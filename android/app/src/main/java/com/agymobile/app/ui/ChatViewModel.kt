@@ -73,6 +73,7 @@ data class ChatUiState(
     val isExternalRunning: Boolean = false,
     val queuedMessages: List<QueuedMessageDto> = emptyList(),
     val pendingAttachments: List<AttachmentDto> = emptyList(),
+    val pendingAttachmentThumbnails: Map<String, ByteArray> = emptyMap(),
     val isUploadingAttachment: Boolean = false,
     val artifactsCount: Int = 0,
     val subagentsCount: Int = 0,
@@ -654,6 +655,37 @@ class ChatViewModel(
         }
     }
 
+    fun renameSession(sessionId: String, newTitle: String) {
+        val clean = newTitle.trim()
+        if (clean.isEmpty()) return
+        val settings = _uiState.value.settings
+        if (!settings.isConfigured) return
+        viewModelScope.launch {
+            api.updateSession(
+                settings.serverUrl,
+                settings.authToken,
+                sessionId,
+                UpdateSessionRequest(title = clean),
+            ).onSuccess { updated ->
+                refreshSidebarQuietly()
+                if (_uiState.value.currentSessionId == sessionId || _uiState.value.currentSessionId == updated.id) {
+                    _uiState.update { it.copy(currentSessionId = updated.id, currentSessionTitle = updated.title) }
+                }
+            }.onFailure { err ->
+                _uiState.update { it.copy(errorBanner = err.message ?: "重命名失败") }
+            }
+        }
+    }
+
+    fun regenerateLastTurn() {
+        val lastUserMsg = _uiState.value.messages.lastOrNull { it.role == "user" } ?: return
+        sendMessage(
+            rawPrompt = lastUserMsg.content,
+            queueIfBusy = false,
+            attachmentsOverride = lastUserMsg.attachments,
+        )
+    }
+
     fun togglePinSession(session: SessionSummary) {
         val settings = _uiState.value.settings
         if (!settings.isConfigured) return
@@ -716,7 +748,7 @@ class ChatViewModel(
 
     // --- Attachments & @ File Mention Search ---
 
-    fun uploadAttachment(fileName: String, mimeType: String, bytes: ByteArray) {
+    fun uploadAttachment(fileName: String, mimeType: String, bytes: ByteArray, thumbnailBytes: ByteArray? = null) {
         val settings = _uiState.value.settings
         if (!settings.isConfigured) return
         viewModelScope.launch {
@@ -724,9 +756,15 @@ class ChatViewModel(
             api.uploadFile(settings.serverUrl, settings.authToken, fileName, mimeType, bytes).fold(
                 onSuccess = { att ->
                     _uiState.update {
+                        val nextThumbs = if (thumbnailBytes != null && thumbnailBytes.isNotEmpty()) {
+                            it.pendingAttachmentThumbnails + (att.path to thumbnailBytes)
+                        } else {
+                            it.pendingAttachmentThumbnails
+                        }
                         it.copy(
                             isUploadingAttachment = false,
                             pendingAttachments = it.pendingAttachments + att,
+                            pendingAttachmentThumbnails = nextThumbs,
                         )
                     }
                 },
@@ -747,7 +785,12 @@ class ChatViewModel(
     }
 
     fun removePendingAttachment(path: String) {
-        _uiState.update { it.copy(pendingAttachments = it.pendingAttachments.filterNot { a -> a.path == path }) }
+        _uiState.update {
+            it.copy(
+                pendingAttachments = it.pendingAttachments.filterNot { a -> a.path == path },
+                pendingAttachmentThumbnails = it.pendingAttachmentThumbnails - path,
+            )
+        }
     }
 
     fun queryFileMentions(query: String) {
@@ -770,7 +813,11 @@ class ChatViewModel(
 
     // --- Send, Queue & Cancel ---
 
-    fun sendMessage(rawPrompt: String, queueIfBusy: Boolean = false) {
+    fun sendMessage(
+        rawPrompt: String,
+        queueIfBusy: Boolean = false,
+        attachmentsOverride: List<AttachmentDto>? = null,
+    ) {
         val prompt = rawPrompt.trim()
         if (prompt.isEmpty()) return
         val state = _uiState.value
@@ -783,7 +830,8 @@ class ChatViewModel(
         val isBusy = state.activeRun != null
         if (isBusy && !queueIfBusy) return
 
-        val attachmentsToSend = state.pendingAttachments
+        val usesDraftAttachments = attachmentsOverride == null
+        val attachmentsToSend = attachmentsOverride ?: state.pendingAttachments
         val epoch = if (isBusy) sessionEpoch else nextSessionEpoch()
 
         viewModelScope.launch {
@@ -845,7 +893,8 @@ class ChatViewModel(
                         _uiState.update { st ->
                             st.copy(
                                 isSending = false,
-                                pendingAttachments = emptyList(),
+                                pendingAttachments = if (usesDraftAttachments) emptyList() else st.pendingAttachments,
+                                pendingAttachmentThumbnails = if (usesDraftAttachments) emptyMap() else st.pendingAttachmentThumbnails,
                                 queuedMessages = st.queuedMessages + response.queuedMessage,
                             )
                         }
@@ -868,7 +917,8 @@ class ChatViewModel(
                             currentSessionId = realSid,
                             currentSource = "mobile",
                             isExternalRunning = false,
-                            pendingAttachments = emptyList(),
+                            pendingAttachments = if (usesDraftAttachments) emptyList() else st.pendingAttachments,
+                            pendingAttachmentThumbnails = if (usesDraftAttachments) emptyMap() else st.pendingAttachmentThumbnails,
                             messages = appended,
                             activeRun = run,
                             liveStatusLabel = "已提交到后端，正在启动 agy...",

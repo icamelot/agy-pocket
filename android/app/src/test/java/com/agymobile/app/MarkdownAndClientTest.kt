@@ -3,8 +3,10 @@ package com.agymobile.app
 import com.agymobile.app.data.AgyApiClient
 import com.agymobile.app.data.SseEvent
 import com.agymobile.app.data.normalizeServerUrl
+import com.agymobile.app.ui.CodeHighlighter
 import com.agymobile.app.ui.MarkdownBlock
 import com.agymobile.app.ui.MarkdownParser
+import com.agymobile.app.ui.MathFormatter
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
 import okhttp3.mockwebserver.MockResponse
@@ -53,6 +55,14 @@ class MarkdownAndClientTest {
         val codeBlock = blocks.last() as MarkdownBlock.CodeBlock
         assertEquals("kotlin", codeBlock.language)
         assertEquals(false, codeBlock.isClosed)
+
+        val formattedMath = MathFormatter.format("""\alpha + \frac{1}{2} \le x^2""")
+        assertTrue(formattedMath.contains("α"))
+        assertTrue(formattedMath.contains("≤"))
+        assertTrue(formattedMath.contains("²"))
+
+        val highlighted = CodeHighlighter.highlight("def add(a, b):\n    return a + b # sum", "python")
+        assertTrue(highlighted.spanStyles.size >= 4)
     }
 
     @Test

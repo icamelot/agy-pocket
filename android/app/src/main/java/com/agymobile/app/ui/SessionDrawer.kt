@@ -1,6 +1,7 @@
 package com.agymobile.app.ui
 
-import androidx.compose.foundation.background
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -26,14 +27,19 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.DataUsage
-import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PushPin
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Smartphone
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -44,17 +50,23 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.agymobile.app.R
 import com.agymobile.app.data.ProjectDto
 import com.agymobile.app.data.SessionSummary
 
@@ -65,6 +77,7 @@ fun SessionDrawerContent(
     projects: List<ProjectDto>,
     sessions: List<SessionSummary>,
     currentSessionId: String?,
+    currentWorkdir: String,
     searchQuery: String,
     activeFilter: SessionFilter,
     includeSubagents: Boolean,
@@ -75,14 +88,18 @@ fun SessionDrawerContent(
     onNewSessionInProject: (workdir: String?) -> Unit,
     onAddProjectFolder: () -> Unit,
     onSelectSession: (String) -> Unit,
+    onRenameSession: (String, String) -> Unit,
     onDeleteSession: (String) -> Unit,
     onTogglePin: (SessionSummary) -> Unit,
+    onRefresh: () -> Unit,
     onOpenUsageEnv: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
-    val collapsedProjects = remember { mutableStateMapOf<String, Boolean>() }
+    // Explicit user toggles override smart defaults (active project + running projects expanded; others collapsed!)
+    val manualExpandState = remember { mutableStateMapOf<String, Boolean>() }
+    var renamingSession by remember { mutableStateOf<SessionSummary?>(null) }
+    var renameText by remember { mutableStateOf("") }
 
-    // Group sessions by workdir/project path cleanly, preserving pinned/custom projects even if empty
     val grouped: List<Pair<ProjectDto, List<SessionSummary>>> = remember(projects, sessions) {
         val byPath = linkedMapOf<String, MutableList<SessionSummary>>()
         projects.forEach { p -> byPath.putIfAbsent(p.path, mutableListOf()) }
@@ -106,134 +123,165 @@ fun SessionDrawerContent(
             .sortedWith(
                 compareByDescending<Pair<ProjectDto, List<SessionSummary>>> { it.first.pinned }
                     .thenByDescending { pair -> pair.second.any { it.isExternalRunning || it.activeRunStatus == "running" } }
+                    .thenByDescending { pair -> pair.second.any { it.id == currentSessionId } }
                     .thenByDescending { pair -> pair.second.maxOfOrNull { it.updatedAt } ?: pair.first.lastActivity }
             )
     }
 
     ModalDrawerSheet(
         modifier = Modifier
-            .widthIn(max = 330.dp)
+            .widthIn(max = 328.dp)
             .fillMaxHeight(),
+        drawerContainerColor = MaterialTheme.colorScheme.surface,
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(12.dp),
+                .padding(horizontal = 14.dp, vertical = 12.dp),
         ) {
-            // Header
+            // Brand header with official Antigravity icon + New Chat + Refresh
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 4.dp, vertical = 6.dp),
+                    .padding(vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
+                Surface(
+                    shape = CircleShape,
+                    color = Color.White,
+                    modifier = Modifier
+                        .size(28.dp)
+                        .border(0.75.dp, MaterialTheme.colorScheme.outline, CircleShape),
+                ) {
+                    Image(
+                        painter = painterResource(id = R.mipmap.ic_launcher_foreground),
+                        contentDescription = "AGY Pocket",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+                Spacer(Modifier.width(10.dp))
                 Text(
                     text = "AGY Pocket",
-                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                    modifier = Modifier.weight(1f),
                 )
+                IconButton(onClick = onRefresh, modifier = Modifier.size(34.dp)) {
+                    Icon(Icons.Default.Refresh, contentDescription = "刷新", modifier = Modifier.size(18.dp))
+                }
+                Spacer(Modifier.width(4.dp))
                 Surface(
-                    shape = RoundedCornerShape(20.dp),
+                    shape = RoundedCornerShape(18.dp),
                     color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.clickable { onNewSessionInProject(null) },
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(18.dp))
+                        .clickable { onNewSessionInProject(null) },
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Icon(
                             Icons.Default.Add,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.onPrimary,
-                            modifier = Modifier.size(16.dp),
+                            modifier = Modifier.size(15.dp),
                         )
-                        Spacer(Modifier.width(4.dp))
-                        Text(
-                            text = "新对话",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.onPrimary,
-                        )
+                        Spacer(Modifier.width(3.dp))
+                        Text("新对话", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onPrimary)
                     }
                 }
             }
 
-            // Search bar (FTS5 + local filter)
+            Spacer(Modifier.height(6.dp))
+
+            // Compact Search
             OutlinedTextField(
                 value = searchQuery,
                 onValueChange = onSearchChange,
-                placeholder = { Text("搜索电脑与手机会话...") },
-                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                placeholder = { Text("搜索电脑与手机会话...", style = MaterialTheme.typography.bodySmall) },
+                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(17.dp)) },
                 singleLine = true,
                 shape = RoundedCornerShape(14.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 4.dp),
+                modifier = Modifier.fillMaxWidth(),
             )
 
-            // Filter chips + Add project button
+            Spacer(Modifier.height(6.dp))
+
+            // Filter pills
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
             ) {
                 FilterChip(
                     selected = activeFilter == SessionFilter.ALL,
                     onClick = { onFilterChange(SessionFilter.ALL) },
-                    label = { Text("全部") },
+                    label = { Text("全部", style = MaterialTheme.typography.labelSmall) },
                 )
                 FilterChip(
                     selected = activeFilter == SessionFilter.RUNNING,
                     onClick = { onFilterChange(SessionFilter.RUNNING) },
-                    label = { Text("运行中") },
+                    label = { Text("运行中", style = MaterialTheme.typography.labelSmall) },
                 )
                 FilterChip(
                     selected = activeFilter == SessionFilter.PINNED,
                     onClick = { onFilterChange(SessionFilter.PINNED) },
-                    label = { Text("收藏") },
+                    label = { Text("收藏", style = MaterialTheme.typography.labelSmall) },
                 )
                 FilterChip(
                     selected = includeSubagents,
                     onClick = onToggleSubagents,
-                    label = { Text("含子任务") },
+                    label = { Text("含子任务", style = MaterialTheme.typography.labelSmall) },
                 )
             }
 
             OutlinedButton(
                 onClick = onAddProjectFolder,
+                shape = RoundedCornerShape(12.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = 4.dp),
+                    .padding(top = 2.dp),
             ) {
                 Icon(Icons.Default.CreateNewFolder, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(6.dp))
-                Text("选择目录 / 新建项目文件夹")
+                Text("选择目录 / 新建项目", style = MaterialTheme.typography.labelLarge)
             }
 
-            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+            HorizontalDivider(
+                modifier = Modifier.padding(vertical = 8.dp),
+                color = MaterialTheme.colorScheme.outlineVariant,
+            )
 
-            // Project-grouped session tree
+            // Clean smart-collapsed Project Tree
             LazyColumn(
                 modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
             ) {
-                grouped.forEach { (project, projectSessions) ->
+                grouped.forEachIndexed { projIdx, (project, projectSessions) ->
                     val projectKey = project.path.ifBlank { "__default__" }
-                    val isCollapsed = collapsedProjects[projectKey] == true
                     val hasRunning = projectSessions.any { it.isExternalRunning || it.activeRunStatus == "running" }
+                    val containsCurrent = projectSessions.any { it.id == currentSessionId } ||
+                        (currentWorkdir.isNotBlank() && project.path == currentWorkdir)
+                    val defaultExpanded = searchQuery.isNotBlank() ||
+                        activeFilter != SessionFilter.ALL ||
+                        containsCurrent ||
+                        hasRunning ||
+                        projIdx == 0
+                    val isExpanded = manualExpandState[projectKey] ?: defaultExpanded
 
                     item(key = "proj_$projectKey") {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
-                                .clickable { collapsedProjects[projectKey] = !isCollapsed }
-                                .padding(horizontal = 6.dp, vertical = 6.dp),
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { manualExpandState[projectKey] = !isExpanded }
+                                .padding(horizontal = 6.dp, vertical = 7.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Icon(
-                                imageVector = if (isCollapsed) Icons.Default.ExpandMore else Icons.Default.ExpandLess,
+                                imageVector = if (isExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.size(16.dp),
@@ -245,44 +293,41 @@ fun SessionDrawerContent(
                                 tint = if (hasRunning) Color(0xFF22C55E) else MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.size(16.dp),
                             )
-                            Spacer(Modifier.width(6.dp))
+                            Spacer(Modifier.width(7.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "${project.name} (${projectSessions.size})",
+                                    text = project.name,
                                     style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
-                                if (project.path.isNotBlank()) {
-                                    Text(
-                                        text = project.path,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
                             }
+                            Text(
+                                text = "${projectSessions.size}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(end = 4.dp),
+                            )
                             IconButton(
                                 onClick = { onNewSessionInProject(project.path.ifBlank { null }) },
-                                modifier = Modifier.size(28.dp),
+                                modifier = Modifier.size(26.dp),
                             ) {
-                                Icon(
-                                    Icons.Default.Add,
-                                    contentDescription = "在该项目下新建对话",
-                                    modifier = Modifier.size(16.dp),
-                                )
+                                Icon(Icons.Default.Add, contentDescription = "在此项目新建对话", modifier = Modifier.size(16.dp))
                             }
                         }
                     }
 
-                    if (!isCollapsed) {
+                    if (isExpanded) {
                         items(projectSessions, key = { it.id }) { session ->
-                            SessionRowItem(
+                            CleanSessionRow(
                                 session = session,
                                 selected = session.id == currentSessionId,
                                 onSelect = { onSelectSession(session.id) },
                                 onTogglePin = { onTogglePin(session) },
+                                onRequestRename = {
+                                    renamingSession = session
+                                    renameText = session.title
+                                },
                                 onDelete = { onDeleteSession(session.id) },
                             )
                         }
@@ -290,46 +335,52 @@ fun SessionDrawerContent(
                 }
             }
 
-            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+            HorizontalDivider(
+                modifier = Modifier.padding(vertical = 8.dp),
+                color = MaterialTheme.colorScheme.outlineVariant,
+            )
 
-            // Bottom quick actions: Usage/Env + Settings
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
                     modifier = Modifier
                         .weight(1f)
+                        .clip(RoundedCornerShape(12.dp))
                         .clickable(onClick = onOpenUsageEnv),
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center,
                     ) {
-                        Icon(Icons.Default.DataUsage, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Default.DataUsage, contentDescription = null, modifier = Modifier.size(17.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("额度/环境", style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                        Text("额度/环境", style = MaterialTheme.typography.labelMedium, maxLines = 1)
                     }
                 }
 
                 Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
                     modifier = Modifier
                         .weight(1f)
+                        .clip(RoundedCornerShape(12.dp))
                         .clickable(onClick = onOpenSettings),
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center,
                     ) {
-                        Icon(Icons.Default.Settings, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Default.Settings, contentDescription = null, modifier = Modifier.size(17.dp))
                         Spacer(Modifier.width(6.dp))
                         Text(
                             text = if (serverUrl.isBlank()) "未配置" else "设置",
-                            style = MaterialTheme.typography.labelLarge,
+                            style = MaterialTheme.typography.labelMedium,
                             maxLines = 1,
                         )
                     }
@@ -337,62 +388,100 @@ fun SessionDrawerContent(
             }
         }
     }
+
+    val targetRename = renamingSession
+    if (targetRename != null) {
+        AlertDialog(
+            onDismissRequest = { renamingSession = null },
+            title = { Text("重命名会话") },
+            text = {
+                OutlinedTextField(
+                    value = renameText,
+                    onValueChange = { renameText = it },
+                    singleLine = true,
+                    label = { Text("新标题") },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onRenameSession(targetRename.id, renameText)
+                        renamingSession = null
+                    },
+                    enabled = renameText.isNotBlank(),
+                ) { Text("保存") }
+            },
+            dismissButton = {
+                TextButton(onClick = { renamingSession = null }) { Text("取消") }
+            },
+        )
+    }
 }
 
 @Composable
-private fun SessionRowItem(
+private fun CleanSessionRow(
     session: SessionSummary,
     selected: Boolean,
     onSelect: () -> Unit,
     onTogglePin: () -> Unit,
+    onRequestRename: () -> Unit,
     onDelete: () -> Unit,
 ) {
     val isRunning = session.isExternalRunning || session.activeRunStatus == "running"
     val isDesktop = session.source == "desktop"
+    var menuExpanded by remember { mutableStateOf(false) }
 
     Surface(
         shape = RoundedCornerShape(10.dp),
         color = if (selected) MaterialTheme.colorScheme.surfaceVariant else Color.Transparent,
         modifier = Modifier
             .fillMaxWidth()
-            .padding(start = 12.dp)
+            .padding(start = 10.dp)
+            .clip(RoundedCornerShape(10.dp))
             .clickable(onClick = onSelect),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 10.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                .padding(start = 10.dp, end = 2.dp, top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (isRunning) {
-                Box(
-                    modifier = Modifier
-                        .size(8.dp)
-                        .clip(CircleShape)
-                        .background(Color(0xFF22C55E)),
-                )
-                Spacer(Modifier.width(6.dp))
+                BreathingDot(color = Color(0xFF22C55E), sizeDp = 8)
+                Spacer(Modifier.width(8.dp))
             } else {
                 Icon(
                     imageVector = if (isDesktop) Icons.Default.Computer else Icons.Default.Smartphone,
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
                     modifier = Modifier.size(14.dp),
                 )
-                Spacer(Modifier.width(6.dp))
+                Spacer(Modifier.width(8.dp))
             }
 
             Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = session.title,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    style = MaterialTheme.typography.bodyMedium.copy(
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                    ),
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (session.pinned) {
+                        Icon(
+                            Icons.Default.PushPin,
+                            contentDescription = "已收藏",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(12.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                    }
+                    Text(
+                        text = session.title,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                        ),
+                    )
+                }
                 val subtitle = when {
-                    session.isExternalRunning -> "电脑端运行中 · 点开实时观看"
+                    session.isExternalRunning -> "电脑端运行中 · 实时观看"
                     session.activeRunStatus == "running" -> "后台生成中..."
                     else -> session.lastMessagePreview
                 }
@@ -407,23 +496,39 @@ private fun SessionRowItem(
                 }
             }
 
-            IconButton(onClick = onTogglePin, modifier = Modifier.size(28.dp)) {
-                Icon(
-                    Icons.Default.PushPin,
-                    contentDescription = "置顶",
-                    tint = if (session.pinned) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
-                    modifier = Modifier.size(15.dp),
-                )
-            }
-
-            if (!isDesktop) {
-                IconButton(onClick = onDelete, modifier = Modifier.size(28.dp)) {
+            Box {
+                IconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(28.dp)) {
                     Icon(
-                        Icons.Default.DeleteOutline,
-                        contentDescription = "删除会话",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        Icons.Default.MoreVert,
+                        contentDescription = "会话操作",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
                         modifier = Modifier.size(16.dp),
                     )
+                }
+                DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
+                    DropdownMenuItem(
+                        text = { Text(if (session.pinned) "取消收藏" else "置顶收藏") },
+                        onClick = {
+                            menuExpanded = false
+                            onTogglePin()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("重命名") },
+                        onClick = {
+                            menuExpanded = false
+                            onRequestRename()
+                        },
+                    )
+                    if (!isDesktop) {
+                        DropdownMenuItem(
+                            text = { Text("删除会话", color = MaterialTheme.colorScheme.error) },
+                            onClick = {
+                                menuExpanded = false
+                                onDelete()
+                            },
+                        )
+                    }
                 }
             }
         }

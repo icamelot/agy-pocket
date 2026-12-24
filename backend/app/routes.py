@@ -190,14 +190,14 @@ async def _ensure_imported_session(
 
 @router.get("/healthz")
 async def healthz() -> dict[str, Any]:
-    return {"ok": True, "service": "agy-mobile-backend", "version": "0.2.0"}
+    return {"ok": True, "service": "agy-mobile-backend", "version": "0.3.0"}
 
 
 @router.get("/api/ping", dependencies=[Depends(require_auth)])
 async def ping(settings: Settings = Depends(get_settings)) -> dict[str, Any]:
     return {
         "ok": True,
-        "version": "0.2.0",
+        "version": "0.3.0",
         "agy_mode": settings.agy_mode or "default",
         "agy_model": settings.agy_model or "default",
         "default_workdir": str(settings.agy_workdir),

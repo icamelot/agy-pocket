@@ -76,6 +76,13 @@ def strip_user_request_tags(raw: str) -> str:
     return raw.strip()
 
 
+def _safe_int(val: Any, default: int = 0) -> int:
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
 def _summarize_tool_call(tc: dict[str, Any]) -> dict[str, str]:
     name = str(tc.get("name") or "tool")
     args = tc.get("args")
@@ -86,14 +93,14 @@ def _summarize_tool_call(tc: dict[str, Any]) -> dict[str, str]:
             if val is not None:
                 s = str(val).strip().strip('"')
                 if s:
-                    summary = s[:140]
+                    summary = s[:160]
                     break
         if not summary and args:
             first_k = next(iter(args.keys()))
-            summary = f"{first_k}={str(args[first_k]).strip()[:100]}"
+            summary = f"{first_k}={str(args[first_k]).strip()[:120]}"
     elif args is not None:
-        summary = str(args)[:120]
-    return {"name": name, "summary": summary}
+        summary = str(args)[:140]
+    return {"name": name, "summary": summary, "output": ""}
 
 
 def project_name_from_path(path: str | None) -> str:
@@ -319,6 +326,8 @@ class AgyLocalStore:
                 messages.append(current_asst)
             current_asst = None
 
+        pending_tool_indices: list[int] = []
+
         for idx, raw in enumerate(raw_lines):
             if not raw.strip():
                 continue
@@ -333,6 +342,7 @@ class AgyLocalStore:
 
             if step_type == "USER_INPUT":
                 flush_assistant()
+                pending_tool_indices.clear()
                 text = strip_user_request_tags(str(obj.get("content") or ""))
                 if not text:
                     continue
@@ -345,6 +355,7 @@ class AgyLocalStore:
                         "thinking": "",
                         "tool_calls": [],
                         "attachments": [],
+                        "usage": None,
                         "status": "done",
                         "run_id": None,
                         "created_at": created_at,
@@ -361,6 +372,7 @@ class AgyLocalStore:
                         "thinking": "",
                         "tool_calls": [],
                         "attachments": [],
+                        "usage": {"input_tokens": 0, "output_tokens": 0, "model": ""},
                         "status": "done",
                         "run_id": None,
                         "created_at": created_at,
@@ -378,6 +390,15 @@ class AgyLocalStore:
                     for tc in tcs:
                         if isinstance(tc, dict):
                             current_asst["tool_calls"].append(_summarize_tool_call(tc))
+                            pending_tool_indices.append(len(current_asst["tool_calls"]) - 1)
+
+                usage = current_asst["usage"]
+                if obj.get("model"):
+                    usage["model"] = str(obj["model"])
+                if obj.get("input_tokens") is not None:
+                    usage["input_tokens"] = _safe_int(obj["input_tokens"], usage.get("input_tokens", 0))
+                if obj.get("output_tokens") is not None:
+                    usage["output_tokens"] = usage.get("output_tokens", 0) + _safe_int(obj["output_tokens"], 0)
 
                 text = str(obj.get("content") or "").strip()
                 if text:
@@ -391,6 +412,20 @@ class AgyLocalStore:
                 st = str(obj.get("status") or "").upper()
                 if st in {"ACTIVE", "RUNNING", "PENDING"}:
                     current_asst["status"] = "streaming"
+            elif step_type == "GENERIC" and current_asst is not None and pending_tool_indices:
+                # Attach concise tool output snippet to the corresponding preceding tool call
+                tc_idx = pending_tool_indices.pop(0)
+                raw_out = str(obj.get("content") or "").strip()
+                if raw_out and tc_idx < len(current_asst["tool_calls"]):
+                    # Strip leading Created At / Completed At metadata headers if present
+                    cleaned_lines = [
+                        ln for ln in raw_out.splitlines()
+                        if not ln.startswith("Created At:") and not ln.startswith("Completed At:")
+                    ]
+                    snippet = "\n".join(cleaned_lines).strip()
+                    if len(snippet) > 420:
+                        snippet = snippet[:419].rstrip() + "…"
+                    current_asst["tool_calls"][tc_idx]["output"] = snippet
 
         flush_assistant()
         return messages, len(raw_lines)

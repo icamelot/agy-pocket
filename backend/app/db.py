@@ -93,6 +93,7 @@ class Database:
                 thinking TEXT NOT NULL DEFAULT '',
                 tool_calls_json TEXT NOT NULL DEFAULT '[]',
                 attachments_json TEXT NOT NULL DEFAULT '[]',
+                usage_json TEXT,
                 status TEXT NOT NULL,
                 run_id TEXT,
                 created_at TEXT NOT NULL,
@@ -169,6 +170,7 @@ class Database:
             ("thinking", "TEXT NOT NULL DEFAULT ''"),
             ("tool_calls_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("attachments_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("usage_json", "TEXT"),
         ]
         for col, ddl in msg_additions:
             if col not in msg_cols:
@@ -198,6 +200,15 @@ class Database:
         d = dict(row)
         d["tool_calls"] = _loads_json_list(d.pop("tool_calls_json", "[]"))
         d["attachments"] = _loads_json_list(d.pop("attachments_json", "[]"))
+        raw_usage = d.pop("usage_json", None)
+        d["usage"] = None
+        if raw_usage:
+            try:
+                u = json.loads(raw_usage)
+                if isinstance(u, dict):
+                    d["usage"] = u
+            except json.JSONDecodeError:
+                pass
         return d
 
     async def recover_orphaned_runs(self) -> int:
@@ -485,13 +496,15 @@ class Database:
                 if row and int(row["c"]) > 0:
                     return
                 for m in transcript_messages:
+                    usage_val = m.get("usage")
+                    usage_str = json.dumps(usage_val, ensure_ascii=False) if isinstance(usage_val, dict) else None
                     await self.conn.execute(
                         """
                         INSERT INTO messages(
                             id, session_id, role, content, thinking, tool_calls_json,
-                            attachments_json, status, run_id, created_at, updated_at
+                            attachments_json, usage_json, status, run_id, created_at, updated_at
                         )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
                         """,
                         (
                             uuid.uuid4().hex,
@@ -501,6 +514,7 @@ class Database:
                             m.get("thinking", ""),
                             json.dumps(m.get("tool_calls", []), ensure_ascii=False),
                             json.dumps(m.get("attachments", []), ensure_ascii=False),
+                            usage_str,
                             m.get("status", "done"),
                             m.get("created_at") or utc_now_iso(),
                             m.get("updated_at") or utc_now_iso(),
@@ -515,7 +529,7 @@ class Database:
         cursor = await self.conn.execute(
             """
             SELECT id, session_id, role, content, thinking, tool_calls_json,
-                   attachments_json, status, run_id, created_at, updated_at
+                   attachments_json, usage_json, status, run_id, created_at, updated_at
             FROM messages
             WHERE session_id = ?
             ORDER BY created_at ASC, rowid ASC
@@ -904,6 +918,7 @@ class Database:
         delta_text: str | None = None,
         thinking_delta: str | None = None,
         tool_call: dict[str, str] | None = None,
+        usage: dict[str, Any] | None = None,
         final_content: str | None = None,
         final_status: str | None = None,
         error: str | None = None,
@@ -961,6 +976,12 @@ class Database:
                     await self.conn.execute(
                         "UPDATE messages SET tool_calls_json = ?, updated_at = ? WHERE id = ?",
                         (json.dumps(existing_tcs, ensure_ascii=False), now, assistant_msg_id),
+                    )
+
+                if usage is not None:
+                    await self.conn.execute(
+                        "UPDATE messages SET usage_json = ?, updated_at = ? WHERE id = ?",
+                        (json.dumps(usage, ensure_ascii=False), now, assistant_msg_id),
                     )
 
                 if final_status is not None:

@@ -4,6 +4,8 @@ import android.graphics.BitmapFactory
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -27,6 +29,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AccountTree
 import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Refresh
@@ -44,15 +47,22 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -173,6 +183,7 @@ private fun ArtifactsTab(
     onCloseOpened: () -> Unit,
 ) {
     if (opened != null) {
+        val clipboard = LocalClipboardManager.current
         Column(modifier = Modifier.fillMaxSize()) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -186,47 +197,81 @@ private fun ArtifactsTab(
                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
                 )
+                if (!opened.textContent.isNullOrBlank()) {
+                    IconButton(onClick = { clipboard.setText(AnnotatedString(opened.textContent)) }) {
+                        Icon(Icons.Default.ContentCopy, contentDescription = "复制内容", modifier = Modifier.size(18.dp))
+                    }
+                }
             }
             HorizontalDivider()
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .verticalScroll(rememberScrollState())
-                    .padding(vertical = 12.dp),
-            ) {
-                when {
-                    opened.error != null -> {
-                        Text(opened.error, color = MaterialTheme.colorScheme.error)
-                    }
-
-                    opened.imageBytes != null -> {
-                        val bmp = remember(opened.imageBytes) {
-                            BitmapFactory.decodeByteArray(opened.imageBytes, 0, opened.imageBytes.size)
-                        }
-                        if (bmp != null) {
-                            Image(
-                                bitmap = bmp.asImageBitmap(),
-                                contentDescription = opened.item.name,
-                                contentScale = ContentScale.FillWidth,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(10.dp)),
-                            )
-                        } else {
-                            Text("无法解码该图片格式")
-                        }
-                    }
-
-                    opened.item.kind == "markdown" -> {
-                        MarkdownText(markdown = opened.textContent.orEmpty(), modifier = Modifier.fillMaxWidth())
-                    }
-
-                    else -> {
-                        Text(
-                            text = opened.textContent.orEmpty(),
-                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+            if (opened.imageBytes != null) {
+                val bmp = remember(opened.imageBytes) {
+                    BitmapFactory.decodeByteArray(opened.imageBytes, 0, opened.imageBytes.size)
+                }
+                if (bmp != null) {
+                    var scale by remember { mutableFloatStateOf(1f) }
+                    var offset by remember { mutableStateOf(Offset.Zero) }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clip(RoundedCornerShape(10.dp))
+                            .pointerInput(Unit) {
+                                detectTransformGestures { _, pan, zoom, _ ->
+                                    scale = (scale * zoom).coerceIn(1f, 5f)
+                                    offset = if (scale > 1f) offset + pan else Offset.Zero
+                                }
+                            }
+                            .pointerInput(Unit) {
+                                detectTapGestures(
+                                    onDoubleTap = {
+                                        scale = if (scale > 1.2f) 1f else 2.4f
+                                        offset = Offset.Zero
+                                    }
+                                )
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Image(
+                            bitmap = bmp.asImageBitmap(),
+                            contentDescription = opened.item.name,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer(
+                                    scaleX = scale,
+                                    scaleY = scale,
+                                    translationX = offset.x,
+                                    translationY = offset.y,
+                                ),
                         )
+                    }
+                } else {
+                    Text("无法解码该图片格式", modifier = Modifier.padding(16.dp))
+                }
+            } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(vertical = 12.dp),
+                ) {
+                    when {
+                        opened.error != null -> {
+                            Text(opened.error, color = MaterialTheme.colorScheme.error)
+                        }
+
+                        opened.item.kind == "markdown" -> {
+                            MarkdownText(markdown = opened.textContent.orEmpty(), modifier = Modifier.fillMaxWidth())
+                        }
+
+                        else -> {
+                            Text(
+                                text = opened.textContent.orEmpty(),
+                                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                            )
+                        }
                     }
                 }
             }

@@ -90,6 +90,7 @@ class RunManager:
         delta_text: str | None = None,
         thinking_delta: str | None = None,
         tool_call: dict[str, str] | None = None,
+        usage: dict[str, Any] | None = None,
         final_content: str | None = None,
         final_status: str | None = None,
         error: str | None = None,
@@ -101,6 +102,7 @@ class RunManager:
             delta_text=delta_text,
             thinking_delta=thinking_delta,
             tool_call=tool_call,
+            usage=usage,
             final_content=final_content,
             final_status=final_status,
             error=error,
@@ -169,6 +171,7 @@ class RunManager:
         stderr_task: asyncio.Task[None] | None = None
         proc: asyncio.subprocess.Process | None = None
 
+        start_mono = asyncio.get_running_loop().time()
         try:
             await self._emit(run_id, "status", {"label": "Starting agy..."})
 
@@ -261,6 +264,12 @@ class RunManager:
                 elif parsed.kind == "result":
                     status_upper = (parsed.result_status or "SUCCESS").upper()
                     if status_upper == "SUCCESS":
+                        duration_s = round(max(0.0, asyncio.get_running_loop().time() - start_mono), 2)
+                        usage_meta: dict[str, Any] = dict(parsed.usage or {})
+                        usage_meta["duration_seconds"] = duration_s
+                        if overrides.model or self.settings.agy_model:
+                            usage_meta.setdefault("model", overrides.model or self.settings.agy_model)
+
                         accumulated = "".join(accumulated_parts)
                         final_text = accumulated
                         if parsed.final_response:
@@ -291,9 +300,10 @@ class RunManager:
                                     "done",
                                     {
                                         "conversation_id": saved_conv_id,
-                                        "usage": parsed.usage,
+                                        "usage": usage_meta,
                                         "length": len(final_text),
                                     },
+                                    usage=usage_meta,
                                     final_content=final_text,
                                     final_status="done",
                                 )
@@ -304,9 +314,10 @@ class RunManager:
                                 "done",
                                 {
                                     "conversation_id": saved_conv_id,
-                                    "usage": parsed.usage,
+                                    "usage": usage_meta,
                                     "length": len(final_text),
                                 },
+                                usage=usage_meta,
                                 final_status="done",
                             )
                             terminal_emitted = True

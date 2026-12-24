@@ -163,6 +163,16 @@ data class EnvironmentResponse(
 data class ToolCallSummary(
     val name: String,
     val summary: String = "",
+    val output: String = "",
+)
+
+@Serializable
+data class MessageUsage(
+    @SerialName("input_tokens") val inputTokens: Int = 0,
+    @SerialName("output_tokens") val outputTokens: Int = 0,
+    @SerialName("total_tokens") val totalTokens: Int = 0,
+    @SerialName("duration_seconds") val durationSeconds: Double = 0.0,
+    val model: String = "",
 )
 
 @Serializable
@@ -245,6 +255,7 @@ data class MessageDto(
     val thinking: String = "",
     @SerialName("tool_calls") val toolCalls: List<ToolCallSummary> = emptyList(),
     val attachments: List<AttachmentDto> = emptyList(),
+    val usage: MessageUsage? = null,
     val status: String,
     @SerialName("run_id") val runId: String? = null,
     @SerialName("created_at") val createdAt: String = "",

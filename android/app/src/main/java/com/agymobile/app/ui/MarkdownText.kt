@@ -22,6 +22,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -36,7 +37,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
@@ -63,7 +66,7 @@ fun MarkdownText(
     val linkColor = MaterialTheme.colorScheme.primary
 
     SelectionContainer(modifier = modifier) {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             blocks.forEachIndexed { index, block ->
                 val isLast = index == blocks.lastIndex
                 when (block) {
@@ -72,30 +75,7 @@ fun MarkdownText(
                         code = block.code,
                     )
 
-                    is MarkdownBlock.MathBlock -> {
-                        Surface(
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(10.dp),
-                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState())
-                                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                            ) {
-                                Text(
-                                    text = block.expression,
-                                    style = MaterialTheme.typography.bodyMedium.copy(
-                                        fontFamily = FontFamily.Serif,
-                                        fontStyle = FontStyle.Italic,
-                                        fontSize = 15.sp,
-                                    ),
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                )
-                            }
-                        }
-                    }
+                    is MarkdownBlock.MathBlock -> MathBlockCard(expression = block.expression)
 
                     is MarkdownBlock.Table -> MarkdownTableCard(
                         headers = block.headers,
@@ -107,7 +87,7 @@ fun MarkdownText(
                     is MarkdownBlock.Divider -> {
                         HorizontalDivider(
                             modifier = Modifier.padding(vertical = 4.dp),
-                            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
+                            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.55f),
                         )
                     }
 
@@ -121,6 +101,7 @@ fun MarkdownText(
                             text = buildInlineAnnotatedString(block.text, inlineCodeBg, linkColor),
                             style = style,
                             color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.padding(top = if (index > 0) 4.dp else 0.dp),
                         )
                     }
 
@@ -128,13 +109,13 @@ fun MarkdownText(
                         Row(modifier = Modifier.fillMaxWidth()) {
                             Text(
                                 text = "•",
-                                style = MaterialTheme.typography.bodyLarge,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(end = 8.dp),
+                                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Bold),
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(start = 4.dp, end = 10.dp),
                             )
                             Text(
                                 text = buildInlineAnnotatedString(block.text, inlineCodeBg, linkColor),
-                                style = MaterialTheme.typography.bodyLarge.copy(lineHeight = 24.sp),
+                                style = MaterialTheme.typography.bodyLarge,
                                 color = MaterialTheme.colorScheme.onSurface,
                             )
                         }
@@ -144,13 +125,13 @@ fun MarkdownText(
                         Row(modifier = Modifier.fillMaxWidth()) {
                             Text(
                                 text = block.marker,
-                                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(end = 8.dp),
+                                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(start = 2.dp, end = 8.dp),
                             )
                             Text(
                                 text = buildInlineAnnotatedString(block.text, inlineCodeBg, linkColor),
-                                style = MaterialTheme.typography.bodyLarge.copy(lineHeight = 24.sp),
+                                style = MaterialTheme.typography.bodyLarge,
                                 color = MaterialTheme.colorScheme.onSurface,
                             )
                         }
@@ -160,37 +141,96 @@ fun MarkdownText(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f))
-                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
                         ) {
                             Box(
                                 modifier = Modifier
                                     .width(3.dp)
-                                    .height(20.dp)
+                                    .height(22.dp)
+                                    .clip(RoundedCornerShape(2.dp))
                                     .background(MaterialTheme.colorScheme.primary),
                             )
                             Spacer(modifier = Modifier.width(10.dp))
                             Text(
                                 text = buildInlineAnnotatedString(block.text, inlineCodeBg, linkColor),
-                                style = MaterialTheme.typography.bodyMedium.copy(
-                                    fontStyle = FontStyle.Italic,
-                                    lineHeight = 22.sp,
-                                ),
+                                style = MaterialTheme.typography.bodyMedium.copy(fontStyle = FontStyle.Italic),
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
                     }
 
                     is MarkdownBlock.Paragraph -> {
-                        val display = if (isStreaming && isLast) "${block.text}▍" else block.text
+                        val display = if (isStreaming && isLast) "${block.text} ▍" else block.text
                         Text(
                             text = buildInlineAnnotatedString(display, inlineCodeBg, linkColor),
-                            style = MaterialTheme.typography.bodyLarge.copy(lineHeight = 24.sp),
+                            style = MaterialTheme.typography.bodyLarge,
                             color = MaterialTheme.colorScheme.onSurface,
                         )
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MathBlockCard(expression: String) {
+    val clipboard = LocalClipboardManager.current
+    val haptic = LocalHapticFeedback.current
+    var copied by remember { mutableStateOf(false) }
+    val formatted = remember(expression) { MathFormatter.format(expression) }
+
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1500)
+            copied = false
+        }
+    }
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f), RoundedCornerShape(12.dp)),
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .horizontalScroll(rememberScrollState()),
+            ) {
+                Text(
+                    text = formatted,
+                    style = MaterialTheme.typography.bodyLarge.copy(
+                        fontFamily = FontFamily.Serif,
+                        fontSize = 16.sp,
+                        lineHeight = 24.sp,
+                    ),
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+            }
+            IconButton(
+                onClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    clipboard.setText(AnnotatedString(expression))
+                    copied = true
+                },
+                modifier = Modifier.size(30.dp),
+            ) {
+                Icon(
+                    imageVector = if (copied) Icons.Default.Check else Icons.Default.ContentCopy,
+                    contentDescription = "复制公式",
+                    tint = if (copied) Color(0xFF22C55E) else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(15.dp),
+                )
             }
         }
     }
@@ -203,14 +243,15 @@ private fun MarkdownTableCard(
     inlineCodeBg: Color,
     linkColor: Color,
 ) {
-    val borderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
-    val headerBg = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)
+    val borderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.6f)
+    val headerBg = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.75f)
+    val altRowBg = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.25f)
 
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
-            .border(1.dp, borderColor, RoundedCornerShape(10.dp))
+            .clip(RoundedCornerShape(12.dp))
+            .border(1.dp, borderColor, RoundedCornerShape(12.dp))
             .horizontalScroll(rememberScrollState()),
     ) {
         Column {
@@ -221,14 +262,14 @@ private fun MarkdownTableCard(
                         style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                         color = MaterialTheme.colorScheme.onSurface,
                         modifier = Modifier
-                            .widthIn(min = 100.dp, max = 240.dp)
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                            .widthIn(min = 104.dp, max = 240.dp)
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
                     )
                 }
             }
-            rows.forEach { row ->
+            rows.forEachIndexed { rIdx, row ->
                 HorizontalDivider(color = borderColor)
-                Row {
+                Row(modifier = Modifier.background(if (rIdx % 2 == 1) altRowBg else Color.Transparent)) {
                     val colCount = maxOf(headers.size, row.size)
                     for (c in 0 until colCount) {
                         val cell = row.getOrElse(c) { "" }
@@ -237,8 +278,8 @@ private fun MarkdownTableCard(
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurface,
                             modifier = Modifier
-                                .widthIn(min = 100.dp, max = 240.dp)
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                                .widthIn(min = 104.dp, max = 240.dp)
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
                         )
                     }
                 }
@@ -253,7 +294,10 @@ private fun CodeBlockCard(
     code: String,
 ) {
     val clipboard = LocalClipboardManager.current
+    val haptic = LocalHapticFeedback.current
     var copied by remember { mutableStateOf(false) }
+    val highlighted = remember(code, language) { CodeHighlighter.highlight(code, language) }
+    val lineCount = remember(code) { if (code.isEmpty()) 0 else code.count { it == '\n' } + 1 }
 
     LaunchedEffect(copied) {
         if (copied) {
@@ -263,28 +307,39 @@ private fun CodeBlockCard(
     }
 
     Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(12.dp),
-        color = Color(0xFF16181D),
-        tonalElevation = 2.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, Color(0xFF252B37), RoundedCornerShape(14.dp)),
+        shape = RoundedCornerShape(14.dp),
+        color = Color(0xFF0E1117),
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(Color(0xFF20232A))
+                    .background(Color(0xFF161B24))
                     .padding(horizontal = 12.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Text(
-                    text = language.ifBlank { "code" },
-                    style = MaterialTheme.typography.labelMedium,
-                    color = Color(0xFFA0A8B8),
-                    fontFamily = FontFamily.Monospace,
-                )
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = language.ifBlank { "code" },
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = Color(0xFFB4BFCE),
+                        fontFamily = FontFamily.Monospace,
+                    )
+                    if (lineCount > 1) {
+                        Text(
+                            text = "$lineCount 行",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color(0xFF6B788E),
+                        )
+                    }
+                }
                 TextButton(
                     onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         clipboard.setText(AnnotatedString(code))
                         copied = true
                     },
@@ -293,9 +348,9 @@ private fun CodeBlockCard(
                         imageVector = if (copied) Icons.Default.Check else Icons.Default.ContentCopy,
                         contentDescription = "Copy code",
                         tint = if (copied) Color(0xFF4ADE80) else Color(0xFFD0D6E2),
-                        modifier = Modifier.size(16.dp),
+                        modifier = Modifier.size(15.dp),
                     )
-                    Spacer(modifier = Modifier.width(4.dp))
+                    Spacer(modifier = Modifier.width(5.dp))
                     Text(
                         text = if (copied) "已复制" else "复制",
                         style = MaterialTheme.typography.labelMedium,
@@ -308,16 +363,15 @@ private fun CodeBlockCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState())
-                    .padding(12.dp),
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
             ) {
                 Text(
-                    text = code,
+                    text = highlighted,
                     style = MaterialTheme.typography.bodyMedium.copy(
                         fontFamily = FontFamily.Monospace,
                         fontSize = 13.sp,
                         lineHeight = 20.sp,
                     ),
-                    color = Color(0xFFE6EDF3),
                 )
             }
         }
@@ -345,15 +399,15 @@ private fun buildInlineAnnotatedString(
                     SpanStyle(
                         fontFamily = FontFamily.Monospace,
                         background = inlineCodeBg,
-                        fontSize = 14.sp,
+                        fontSize = 13.5.sp,
                     )
                 ) {
-                    append(token.substring(1, token.length - 1))
+                    append(" ${token.substring(1, token.length - 1)} ")
                 }
             }
 
             token.startsWith("**") && token.endsWith("**") -> {
-                withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
+                withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) {
                     append(token.substring(2, token.length - 2))
                 }
             }
@@ -365,13 +419,8 @@ private fun buildInlineAnnotatedString(
             }
 
             token.startsWith("$") && token.endsWith("$") && token.length > 2 -> {
-                withStyle(
-                    SpanStyle(
-                        fontFamily = FontFamily.Serif,
-                        fontStyle = FontStyle.Italic,
-                    )
-                ) {
-                    append(token.substring(1, token.length - 1))
+                withStyle(SpanStyle(fontFamily = FontFamily.Serif)) {
+                    append(MathFormatter.format(token.substring(1, token.length - 1)))
                 }
             }
 
