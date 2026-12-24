@@ -1,0 +1,291 @@
+package com.agymobile.app.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
+
+@Composable
+fun MarkdownText(
+    markdown: String,
+    modifier: Modifier = Modifier,
+    isStreaming: Boolean = false,
+) {
+    val blocks = remember(markdown) { MarkdownParser.parse(markdown) }
+    val inlineCodeBg = MaterialTheme.colorScheme.surfaceVariant
+    val linkColor = MaterialTheme.colorScheme.primary
+
+    SelectionContainer(modifier = modifier) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            blocks.forEachIndexed { index, block ->
+                val isLast = index == blocks.lastIndex
+                when (block) {
+                    is MarkdownBlock.CodeBlock -> CodeBlockCard(
+                        language = block.language,
+                        code = block.code,
+                    )
+
+                    is MarkdownBlock.Heading -> {
+                        val style = when (block.level) {
+                            1 -> MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold)
+                            2 -> MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+                            else -> MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
+                        }
+                        Text(
+                            text = buildInlineAnnotatedString(block.text, inlineCodeBg, linkColor),
+                            style = style,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+
+                    is MarkdownBlock.BulletItem -> {
+                        Row(modifier = Modifier.fillMaxWidth()) {
+                            Text(
+                                text = "•",
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(end = 8.dp),
+                            )
+                            Text(
+                                text = buildInlineAnnotatedString(block.text, inlineCodeBg, linkColor),
+                                style = MaterialTheme.typography.bodyLarge.copy(lineHeight = 24.sp),
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                    }
+
+                    is MarkdownBlock.OrderedItem -> {
+                        Row(modifier = Modifier.fillMaxWidth()) {
+                            Text(
+                                text = block.marker,
+                                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(end = 8.dp),
+                            )
+                            Text(
+                                text = buildInlineAnnotatedString(block.text, inlineCodeBg, linkColor),
+                                style = MaterialTheme.typography.bodyLarge.copy(lineHeight = 24.sp),
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                    }
+
+                    is MarkdownBlock.Quote -> {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f))
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .width(3.dp)
+                                    .height(20.dp)
+                                    .background(MaterialTheme.colorScheme.primary)
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Text(
+                                text = buildInlineAnnotatedString(block.text, inlineCodeBg, linkColor),
+                                style = MaterialTheme.typography.bodyMedium.copy(
+                                    fontStyle = FontStyle.Italic,
+                                    lineHeight = 22.sp,
+                                ),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+
+                    is MarkdownBlock.Paragraph -> {
+                        val display = if (isStreaming && isLast) "${block.text}▍" else block.text
+                        Text(
+                            text = buildInlineAnnotatedString(display, inlineCodeBg, linkColor),
+                            style = MaterialTheme.typography.bodyLarge.copy(lineHeight = 24.sp),
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CodeBlockCard(
+    language: String,
+    code: String,
+) {
+    val clipboard = LocalClipboardManager.current
+    var copied by remember { mutableStateOf(false) }
+
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1800)
+            copied = false
+        }
+    }
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        color = Color(0xFF16181D),
+        tonalElevation = 2.dp,
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xFF20232A))
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = language.ifBlank { "code" },
+                    style = MaterialTheme.typography.labelMedium,
+                    color = Color(0xFFA0A8B8),
+                    fontFamily = FontFamily.Monospace,
+                )
+                TextButton(
+                    onClick = {
+                        clipboard.setText(AnnotatedString(code))
+                        copied = true
+                    },
+                ) {
+                    Icon(
+                        imageVector = if (copied) Icons.Default.Check else Icons.Default.ContentCopy,
+                        contentDescription = "Copy code",
+                        tint = if (copied) Color(0xFF4ADE80) else Color(0xFFD0D6E2),
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = if (copied) "已复制" else "复制",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (copied) Color(0xFF4ADE80) else Color(0xFFD0D6E2),
+                    )
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(12.dp),
+            ) {
+                Text(
+                    text = code,
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 13.sp,
+                        lineHeight = 20.sp,
+                    ),
+                    color = Color(0xFFE6EDF3),
+                )
+            }
+        }
+    }
+}
+
+private val inlineTokenRegex = Regex(
+    pattern = "(`[^`]+`|\\*\\*[^*]+\\*\\*|\\*[^*]+\\*|\\[[^\\]]+\\]\\([^)]+\\))",
+)
+
+private fun buildInlineAnnotatedString(
+    text: String,
+    inlineCodeBg: Color,
+    linkColor: Color,
+): AnnotatedString = buildAnnotatedString {
+    var cursor = 0
+    for (match in inlineTokenRegex.findAll(text)) {
+        if (match.range.first > cursor) {
+            append(text.substring(cursor, match.range.first))
+        }
+        val token = match.value
+        when {
+            token.startsWith("`") && token.endsWith("`") -> {
+                withStyle(
+                    SpanStyle(
+                        fontFamily = FontFamily.Monospace,
+                        background = inlineCodeBg,
+                        fontSize = 14.sp,
+                    )
+                ) {
+                    append(token.substring(1, token.length - 1))
+                }
+            }
+
+            token.startsWith("**") && token.endsWith("**") -> {
+                withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
+                    append(token.substring(2, token.length - 2))
+                }
+            }
+
+            token.startsWith("*") && token.endsWith("*") -> {
+                withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
+                    append(token.substring(1, token.length - 1))
+                }
+            }
+
+            token.startsWith("[") -> {
+                val closeBracket = token.indexOf("](")
+                val label = if (closeBracket > 1) token.substring(1, closeBracket) else token
+                withStyle(
+                    SpanStyle(
+                        color = linkColor,
+                        textDecoration = TextDecoration.Underline,
+                    )
+                ) {
+                    append(label)
+                }
+            }
+
+            else -> append(token)
+        }
+        cursor = match.range.last + 1
+    }
+    if (cursor < text.length) {
+        append(text.substring(cursor))
+    }
+}

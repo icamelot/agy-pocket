@@ -1,0 +1,15 @@
+[Unit]
+Description=AGY Mobile Self-Hosted Backend
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/path/to/agy-pocket/backend
+ExecStart=/path/to/agy-pocket/backend/run.sh
+Restart=always
+RestartSec=3
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+
+[Install]
+WantedBy=default.target
