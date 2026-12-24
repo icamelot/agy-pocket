@@ -573,10 +573,10 @@ class RunManager:
         conv_id: str,
         store: AgyLocalStore,
         *,
-        poll_interval: float = 0.5,
+        poll_interval: float = 1.0,
     ) -> AsyncIterator[dict[str, Any]]:
         """Live-tail an externally running desktop `agy` conversation via transcript.jsonl."""
-        last_signature: tuple[int, int, int] | None = None
+        last_stat_sig: tuple[int, int, bool] | None = None
         last_heartbeat = 0.0
         loop = asyncio.get_running_loop()
 
@@ -589,12 +589,13 @@ class RunManager:
                 stat_mtime, stat_size = int(st.st_mtime_ns), int(st.st_size)
             except OSError:
                 pass
-            messages, line_count = await asyncio.to_thread(store.read_transcript, conv_id)
             is_running = bool(meta and meta["is_external_running"])
-            sig = (stat_mtime, stat_size, line_count)
+            stat_sig = (stat_mtime, stat_size, is_running)
 
-            if sig != last_signature:
-                last_signature = sig
+            # Avoid re-parsing multi-megabyte transcript.jsonl when the file has not changed
+            if stat_sig != last_stat_sig:
+                last_stat_sig = stat_sig
+                messages, line_count = await asyncio.to_thread(store.read_transcript, conv_id)
                 yield {
                     "event_type": "external_snapshot",
                     "payload": {

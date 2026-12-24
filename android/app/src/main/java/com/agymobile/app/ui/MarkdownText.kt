@@ -31,6 +31,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -53,7 +54,9 @@ import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 
 /**
  * Splits streaming markdown into a finalized prefix (blocks before the last blank line outside
@@ -101,11 +104,17 @@ fun MarkdownText(
     val inlineCodeBg = MaterialTheme.colorScheme.surfaceVariant
     val linkColor = MaterialTheme.colorScheme.primary
 
-    val blocks = if (isStreaming) {
+    val blocks: List<MarkdownBlock> = if (isStreaming) {
         val (stablePrefix, activeTail) = remember(markdown) { splitStableStreamingPrefix(markdown) }
         val stableBlocks = remember(stablePrefix) { MarkdownParser.parse(stablePrefix) }
         val tailBlocks = remember(activeTail) { MarkdownParser.parse(activeTail) }
         remember(stableBlocks, tailBlocks) { stableBlocks + tailBlocks }
+    } else if (markdown.length > 2200) {
+        // Parse large historical messages off the Android main UI thread to eliminate first-open freezes/ANRs
+        val parsed by produceState<List<MarkdownBlock>?>(initialValue = null, key1 = markdown) {
+            value = withContext(Dispatchers.Default) { MarkdownParser.parse(markdown) }
+        }
+        parsed ?: listOf(MarkdownBlock.Paragraph(markdown.take(1200) + if (markdown.length > 1200) "…" else ""))
     } else {
         remember(markdown) { MarkdownParser.parse(markdown) }
     }
@@ -144,8 +153,11 @@ fun MarkdownText(
                             2 -> MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
                             else -> MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
                         }
+                        val annotated = remember(block.text, cursor, inlineCodeBg, linkColor) {
+                            buildInlineAnnotatedString(block.text + cursor, inlineCodeBg, linkColor)
+                        }
                         Text(
-                            text = buildInlineAnnotatedString(block.text + cursor, inlineCodeBg, linkColor),
+                            text = annotated,
                             style = style,
                             color = MaterialTheme.colorScheme.onSurface,
                             modifier = Modifier.padding(top = if (index > 0) 4.dp else 0.dp),
@@ -153,6 +165,9 @@ fun MarkdownText(
                     }
 
                     is MarkdownBlock.BulletItem -> {
+                        val annotated = remember(block.text, cursor, inlineCodeBg, linkColor) {
+                            buildInlineAnnotatedString(block.text + cursor, inlineCodeBg, linkColor)
+                        }
                         Row(modifier = Modifier.fillMaxWidth()) {
                             Text(
                                 text = "•",
@@ -161,7 +176,7 @@ fun MarkdownText(
                                 modifier = Modifier.padding(start = 4.dp, end = 10.dp),
                             )
                             Text(
-                                text = buildInlineAnnotatedString(block.text + cursor, inlineCodeBg, linkColor),
+                                text = annotated,
                                 style = MaterialTheme.typography.bodyLarge,
                                 color = MaterialTheme.colorScheme.onSurface,
                             )
@@ -169,6 +184,9 @@ fun MarkdownText(
                     }
 
                     is MarkdownBlock.OrderedItem -> {
+                        val annotated = remember(block.text, cursor, inlineCodeBg, linkColor) {
+                            buildInlineAnnotatedString(block.text + cursor, inlineCodeBg, linkColor)
+                        }
                         Row(modifier = Modifier.fillMaxWidth()) {
                             Text(
                                 text = block.marker,
@@ -177,7 +195,7 @@ fun MarkdownText(
                                 modifier = Modifier.padding(start = 2.dp, end = 8.dp),
                             )
                             Text(
-                                text = buildInlineAnnotatedString(block.text + cursor, inlineCodeBg, linkColor),
+                                text = annotated,
                                 style = MaterialTheme.typography.bodyLarge,
                                 color = MaterialTheme.colorScheme.onSurface,
                             )
@@ -185,6 +203,9 @@ fun MarkdownText(
                     }
 
                     is MarkdownBlock.Quote -> {
+                        val annotated = remember(block.text, cursor, inlineCodeBg, linkColor) {
+                            buildInlineAnnotatedString(block.text + cursor, inlineCodeBg, linkColor)
+                        }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -201,7 +222,7 @@ fun MarkdownText(
                             )
                             Spacer(modifier = Modifier.width(10.dp))
                             Text(
-                                text = buildInlineAnnotatedString(block.text + cursor, inlineCodeBg, linkColor),
+                                text = annotated,
                                 style = MaterialTheme.typography.bodyMedium.copy(fontStyle = FontStyle.Italic),
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -209,8 +230,11 @@ fun MarkdownText(
                     }
 
                     is MarkdownBlock.Paragraph -> {
+                        val annotated = remember(block.text, cursor, inlineCodeBg, linkColor) {
+                            buildInlineAnnotatedString(block.text + cursor, inlineCodeBg, linkColor)
+                        }
                         Text(
-                            text = buildInlineAnnotatedString(block.text + cursor, inlineCodeBg, linkColor),
+                            text = annotated,
                             style = MaterialTheme.typography.bodyLarge,
                             color = MaterialTheme.colorScheme.onSurface,
                         )
@@ -220,8 +244,9 @@ fun MarkdownText(
         }
     }
 
-    // Skip expensive SelectionContainer registrar rebuilds during active streaming; restore immediately on finish
-    if (isStreaming) {
+    // SelectionContainer inside LazyColumn triggers severe main-thread layout stalls on huge multi-block messages;
+    // enable free text selection for short finalized messages, while all messages & code blocks have 1-tap copy buttons.
+    if (isStreaming || markdown.length > 2400 || blocks.size > 16) {
         Box(modifier = modifier) { content() }
     } else {
         SelectionContainer(modifier = modifier) { content() }

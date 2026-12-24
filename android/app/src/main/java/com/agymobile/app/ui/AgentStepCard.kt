@@ -175,8 +175,33 @@ fun AgentStepCard(
                     }
 
                     if (toolCalls.isNotEmpty()) {
+                        var showAllTools by remember(messageId) { mutableStateOf(false) }
+                        val maxInitialTools = 15
+                        val hiddenCount = (toolCalls.size - maxInitialTools).coerceAtLeast(0)
+                        val visibleTools = if (showAllTools || hiddenCount == 0) {
+                            toolCalls
+                        } else {
+                            toolCalls.takeLast(maxInitialTools)
+                        }
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            toolCalls.forEachIndexed { idx, tc ->
+                            if (!showAllTools && hiddenCount > 0) {
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable { showAllTools = true },
+                                ) {
+                                    Text(
+                                        text = "展开更早的 $hiddenCount 次工具调用 (共 ${toolCalls.size} 次)",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                    )
+                                }
+                            }
+                            visibleTools.forEachIndexed { idx, tc ->
                                 ToolCallStepRow(index = idx, toolCall = tc)
                             }
                         }

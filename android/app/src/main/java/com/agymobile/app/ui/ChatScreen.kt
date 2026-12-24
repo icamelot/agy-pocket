@@ -247,6 +247,14 @@ fun ChatScreen(
         uiState.sessions.any { it.isExternalRunning || it.activeRunStatus == "running" }
     }
 
+    // Windowed message rendering: show most recent 20 messages immediately on first open
+    // so long 50-200 message sessions never stall main-thread layout.
+    var visibleLimit by remember(uiState.currentSessionId) { mutableStateOf(20) }
+    val hiddenOlderCount = (uiState.messages.size - visibleLimit).coerceAtLeast(0)
+    val displayedMessages = remember(uiState.messages, visibleLimit) {
+        if (uiState.messages.size > visibleLimit) uiState.messages.takeLast(visibleLimit) else uiState.messages
+    }
+
     val isNearBottom by remember {
         derivedStateOf {
             val total = listState.layoutInfo.totalItemsCount
@@ -258,11 +266,20 @@ fun ChatScreen(
         }
     }
 
-    val lastMessageLen = uiState.messages.lastOrNull()?.let { it.content.length + it.thinking.length + it.toolCalls.size * 16 } ?: 0
-    LaunchedEffect(uiState.messages.size, lastMessageLen) {
-        if (uiState.messages.isNotEmpty() && isNearBottom) {
-            // Large scrollOffset keeps the bottom-most line of tall streaming messages pinned in view
-            listState.scrollToItem(index = uiState.messages.lastIndex, scrollOffset = 1_000_000)
+    // Jump to bottom once when opening a session (without forcing 1,000,000px synchronous measure on giant history)
+    LaunchedEffect(uiState.currentSessionId, displayedMessages.isNotEmpty()) {
+        if (displayedMessages.isNotEmpty()) {
+            val targetIdx = displayedMessages.lastIndex + if (hiddenOlderCount > 0) 1 else 0
+            listState.scrollToItem(index = targetIdx)
+        }
+    }
+
+    // Follow active streaming output smoothly while user stays near bottom
+    val lastMessageLen = displayedMessages.lastOrNull()?.let { it.content.length + it.thinking.length + it.toolCalls.size * 16 } ?: 0
+    LaunchedEffect(displayedMessages.size, lastMessageLen) {
+        if (displayedMessages.isNotEmpty() && isNearBottom && (uiState.activeRun != null || uiState.isExternalRunning)) {
+            val targetIdx = displayedMessages.lastIndex + if (hiddenOlderCount > 0) 1 else 0
+            listState.scrollToItem(index = targetIdx, scrollOffset = 1_000_000)
         }
     }
 
@@ -445,8 +462,31 @@ fun ChatScreen(
                                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 16.dp),
                                 verticalArrangement = Arrangement.spacedBy(20.dp),
                             ) {
-                                itemsIndexed(uiState.messages, key = { _, m -> m.id }) { idx, message ->
-                                    val isLastAssistant = idx == uiState.messages.lastIndex && message.role == "assistant"
+                                if (hiddenOlderCount > 0) {
+                                    item(key = "load_older_messages") {
+                                        Box(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Surface(
+                                                shape = RoundedCornerShape(18.dp),
+                                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(18.dp))
+                                                    .clickable { visibleLimit += 25 },
+                                            ) {
+                                                Text(
+                                                    text = "加载更早的 ${minOf(hiddenOlderCount, 25)} 条消息（共隐藏 $hiddenOlderCount 条）",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                itemsIndexed(displayedMessages, key = { _, m -> m.id }) { idx, message ->
+                                    val isLastAssistant = idx == displayedMessages.lastIndex && message.role == "assistant"
                                     MessageItem(
                                         message = message,
                                         isActiveStreaming = uiState.activeRun?.assistantMessageId == message.id,
@@ -460,9 +500,14 @@ fun ChatScreen(
                         }
                     }
 
-                    if (uiState.messages.isNotEmpty() && !isNearBottom) {
+                    if (displayedMessages.isNotEmpty() && !isNearBottom) {
                         SmallFloatingActionButton(
-                            onClick = { scope.launch { listState.animateScrollToItem(uiState.messages.lastIndex) } },
+                            onClick = {
+                                scope.launch {
+                                    val targetIdx = displayedMessages.lastIndex + if (hiddenOlderCount > 0) 1 else 0
+                                    listState.animateScrollToItem(targetIdx)
+                                }
+                            },
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
                                 .padding(bottom = 12.dp),

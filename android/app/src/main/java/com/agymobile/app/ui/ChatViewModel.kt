@@ -116,6 +116,8 @@ class ChatViewModel(
     private var folderPickerTarget: FolderPickerTarget = FolderPickerTarget.SESSION_WORKDIR
     private var sessionEpoch: Long = 0L
     private var initialized = false
+    private var hasSeenFirstResume = false
+    private var lastBootstrapAtMs = 0L
 
     private fun nextSessionEpoch(): Long {
         sessionEpoch += 1L
@@ -255,12 +257,18 @@ class ChatViewModel(
 
     fun onAppResumed() {
         if (!initialized) return
+        // Skip the very first ON_RESUME fired right after init() so we never cancel cold bootstrapAll()!
+        if (!hasSeenFirstResume) {
+            hasSeenFirstResume = true
+            if (System.currentTimeMillis() - lastBootstrapAtMs < 4000L) return
+        }
         val state = _uiState.value
         if (!state.settings.isConfigured || state.showSettings || state.isSending) return
         val epoch = sessionEpoch
         syncJob?.cancel()
         syncJob = viewModelScope.launch {
-            refreshSidebarQuietly()
+            // Refresh sidebar in parallel without blocking active session resync
+            launch { refreshSidebarQuietly() }
             if (epoch != sessionEpoch) return@launch
             val currentId = _uiState.value.currentSessionId
             if (currentId != null) {
@@ -277,7 +285,7 @@ class ChatViewModel(
         val epoch = sessionEpoch
         syncJob?.cancel()
         syncJob = viewModelScope.launch {
-            refreshSidebarQuietly()
+            launch { refreshSidebarQuietly() }
             if (epoch != sessionEpoch) return@launch
             val id = _uiState.value.currentSessionId
             if (id != null) {
@@ -290,46 +298,30 @@ class ChatViewModel(
         val settings = _uiState.value.settings
         if (!settings.isConfigured) return
 
+        lastBootstrapAtMs = System.currentTimeMillis()
         _uiState.update { it.copy(isLoadingSessions = true, errorBanner = null) }
 
-        // Load metadata (models + resolved server default, commands, projects) in background without blocking chat
+        // 1. If we already know the last opened session, start loading it IMMEDIATELY in parallel
+        //    so chat renders on first paint without waiting for projects/sessions/models!
+        val prefId = preferredSessionId?.ifBlank { null }
+        val optimisticLoadDeferred = if (prefId != null) {
+            viewModelScope.async {
+                syncSessionFromServer(prefId, silent = false, epoch = epoch)
+            }
+        } else {
+            null
+        }
+
+        // 2. Load projects & sessions in parallel (non-blocking for chat!)
         viewModelScope.launch {
-            api.getModelsInfo(settings.serverUrl, settings.authToken).onSuccess { resp ->
+            api.listProjects(settings.serverUrl, settings.authToken).onSuccess { projResp ->
                 _uiState.update {
                     it.copy(
-                        availableModels = resp.models,
-                        serverDefaultModelId = resp.defaultModelId.ifBlank { it.serverDefaultModelId },
-                        serverDefaultModelLabel = resp.defaultModelLabel.ifBlank { it.serverDefaultModelLabel },
-                        serverDefaultMode = resp.defaultMode.ifBlank { it.serverDefaultMode },
+                        projects = projResp.projects,
+                        defaultWorkdir = projResp.defaultWorkdir,
+                        currentWorkdir = it.currentWorkdir.ifBlank { projResp.defaultWorkdir },
                     )
                 }
-            }
-        }
-        viewModelScope.launch {
-            api.getCommands(settings.serverUrl, settings.authToken).onSuccess { cmds ->
-                _uiState.update { it.copy(availableCommands = cmds) }
-            }
-        }
-        // Silently pre-warm usage & environment in background so opening the sheet is instant
-        viewModelScope.launch {
-            api.getEnvironment(settings.serverUrl, settings.authToken, refresh = false).onSuccess { env ->
-                _uiState.update {
-                    it.copy(
-                        usageEnv = it.usageEnv.copy(env = env),
-                        serverDefaultModelId = env.defaultModelId.ifBlank { it.serverDefaultModelId },
-                        serverDefaultModelLabel = env.defaultModel.ifBlank { it.serverDefaultModelLabel },
-                        serverDefaultMode = env.defaultMode.ifBlank { it.serverDefaultMode },
-                    )
-                }
-            }
-        }
-        api.listProjects(settings.serverUrl, settings.authToken).onSuccess { projResp ->
-            _uiState.update {
-                it.copy(
-                    projects = projResp.projects,
-                    defaultWorkdir = projResp.defaultWorkdir,
-                    currentWorkdir = it.currentWorkdir.ifBlank { projResp.defaultWorkdir },
-                )
             }
         }
 
@@ -342,26 +334,66 @@ class ChatViewModel(
             pinnedOnly = state.activeFilter == SessionFilter.PINNED,
             includeSubagents = state.includeSubagents,
         )
+
+        // 3. Defer non-critical metadata (models, commands, env) slightly so first screen render stays silky
+        viewModelScope.launch {
+            delay(250L)
+            launch {
+                api.getModelsInfo(settings.serverUrl, settings.authToken).onSuccess { resp ->
+                    _uiState.update {
+                        it.copy(
+                            availableModels = resp.models,
+                            serverDefaultModelId = resp.defaultModelId.ifBlank { it.serverDefaultModelId },
+                            serverDefaultModelLabel = resp.defaultModelLabel.ifBlank { it.serverDefaultModelLabel },
+                            serverDefaultMode = resp.defaultMode.ifBlank { it.serverDefaultMode },
+                        )
+                    }
+                }
+            }
+            launch {
+                api.getCommands(settings.serverUrl, settings.authToken).onSuccess { cmds ->
+                    _uiState.update { it.copy(availableCommands = cmds) }
+                }
+            }
+            launch {
+                api.getEnvironment(settings.serverUrl, settings.authToken, refresh = false).onSuccess { env ->
+                    _uiState.update {
+                        it.copy(
+                            usageEnv = it.usageEnv.copy(env = env),
+                            serverDefaultModelId = env.defaultModelId.ifBlank { it.serverDefaultModelId },
+                            serverDefaultModelLabel = env.defaultModel.ifBlank { it.serverDefaultModelLabel },
+                            serverDefaultMode = env.defaultMode.ifBlank { it.serverDefaultMode },
+                        )
+                    }
+                }
+            }
+        }
+
         if (epoch != sessionEpoch) return
         listResult.fold(
             onSuccess = { sessions ->
                 _uiState.update { it.copy(sessions = sessions, isLoadingSessions = false) }
-                val target = sessions.firstOrNull { it.id == preferredSessionId }
-                    ?: sessions.firstOrNull()
-                if (target != null) {
-                    syncSessionFromServer(target.id, silent = false, epoch = epoch)
-                } else {
-                    _uiState.update {
-                        it.copy(
-                            currentSessionId = null,
-                            currentSessionTitle = "新对话",
-                            currentAgyConversationId = null,
-                            messages = emptyList(),
-                            activeRun = null,
-                            isExternalRunning = false,
-                            queuedMessages = emptyList(),
-                            liveStatusLabel = null,
-                        )
+                optimisticLoadDeferred?.await()
+                if (epoch != sessionEpoch) return
+                // If no preferred session was loaded (or it failed / was deleted), open the top session
+                val loadedId = _uiState.value.currentSessionId
+                if (loadedId == null) {
+                    val target = sessions.firstOrNull { it.id == prefId } ?: sessions.firstOrNull()
+                    if (target != null) {
+                        syncSessionFromServer(target.id, silent = false, epoch = epoch)
+                    } else {
+                        _uiState.update {
+                            it.copy(
+                                currentSessionId = null,
+                                currentSessionTitle = "新对话",
+                                currentAgyConversationId = null,
+                                messages = emptyList(),
+                                activeRun = null,
+                                isExternalRunning = false,
+                                queuedMessages = emptyList(),
+                                liveStatusLabel = null,
+                            )
+                        }
                     }
                 }
             },
@@ -1370,12 +1402,25 @@ class ChatViewModel(
                     if (epoch != sessionEpoch) return@collect
                     when (event) {
                         is SseEvent.ExternalSnapshot -> {
+                            val incoming = event.messages.distinctBy { it.id }
                             _uiState.update { st ->
-                                st.copy(
-                                    messages = event.messages.distinctBy { it.id },
-                                    isExternalRunning = event.isExternalRunning,
-                                    liveStatusLabel = if (event.isExternalRunning) "电脑端正在运行 · 实时同步中" else null,
-                                )
+                                val prevLast = st.messages.lastOrNull()
+                                val nextLast = incoming.lastOrNull()
+                                val unchanged = st.messages.size == incoming.size &&
+                                    st.isExternalRunning == event.isExternalRunning &&
+                                    prevLast?.id == nextLast?.id &&
+                                    prevLast?.content?.length == nextLast?.content?.length &&
+                                    prevLast?.thinking?.length == nextLast?.thinking?.length &&
+                                    prevLast?.toolCalls?.size == nextLast?.toolCalls?.size
+                                if (unchanged) {
+                                    st
+                                } else {
+                                    st.copy(
+                                        messages = incoming,
+                                        isExternalRunning = event.isExternalRunning,
+                                        liveStatusLabel = if (event.isExternalRunning) "电脑端正在运行 · 实时同步中" else null,
+                                    )
+                                }
                             }
                         }
 
