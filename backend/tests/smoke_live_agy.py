@@ -70,6 +70,7 @@ async def main() -> None:
             agy_skip_permissions=False,
             agy_disable_slash_commands=True,
             agy_print_timeout="45s",
+            agy_headless_file_auth=True,
             sse_heartbeat_seconds=10.0,
         )
         app = create_app(settings)

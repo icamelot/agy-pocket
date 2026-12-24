@@ -144,6 +144,7 @@ def _make_settings(tmp_path: Path, agy_bin: str) -> Settings:
         agy_skip_permissions=False,
         agy_disable_slash_commands=True,
         agy_print_timeout="30s",
+        agy_headless_file_auth=True,
         sse_heartbeat_seconds=0.5,
     )
 

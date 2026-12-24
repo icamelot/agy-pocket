@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from collections import deque
 from collections.abc import AsyncIterator
 from typing import Any
@@ -139,9 +140,16 @@ class RunManager:
         try:
             await self._emit(run_id, "status", {"label": "Starting agy..."})
 
+            proc_env = os.environ.copy()
+            # Under headless systemd services on Linux, desktop GNOME/XFCE keyrings are typically locked.
+            # Marking the session as headless/SSH makes agy use its file-based OAuth token storage.
+            if self.settings.agy_headless_file_auth and not proc_env.get("SSH_CONNECTION"):
+                proc_env["SSH_CONNECTION"] = "127.0.0.1 0 127.0.0.1 22"
+
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 cwd=str(self.settings.agy_workdir),
+                env=proc_env,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -192,10 +200,12 @@ class RunManager:
                     )
                 elif parsed.kind == "error":
                     msg = parsed.error_message or "agy reported an error"
+                    err_content = "".join(accumulated_parts) or f"执行失败：{msg}"
                     await self._emit(
                         run_id,
                         "error",
                         {"message": msg},
+                        final_content=err_content if not accumulated_parts else None,
                         final_status="error",
                         error=msg,
                     )
@@ -255,10 +265,12 @@ class RunManager:
                             terminal_emitted = True
                     else:
                         msg = parsed.error_message or f"agy finished with status {status_upper}"
+                        err_content = "".join(accumulated_parts) or f"执行失败：{msg}"
                         await self._emit(
                             run_id,
                             "error",
                             {"message": msg, "status": status_upper},
+                            final_content=err_content if not accumulated_parts else None,
                             final_status="error",
                             error=msg,
                         )
@@ -290,10 +302,12 @@ class RunManager:
                     else:
                         detail = "\n".join(list(stderr_tail)[-5:]).strip()
                         msg = f"agy exited with code {return_code}" + (f": {detail}" if detail else "")
+                        err_content = "".join(accumulated_parts) or f"执行失败：{msg}"
                         await self._emit(
                             run_id,
                             "error",
                             {"message": msg, "exit_code": return_code},
+                            final_content=err_content if not accumulated_parts else None,
                             final_status="error",
                             error=msg,
                         )

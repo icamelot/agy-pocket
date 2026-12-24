@@ -28,6 +28,7 @@ class Settings:
     agy_skip_permissions: bool
     agy_disable_slash_commands: bool
     agy_print_timeout: str
+    agy_headless_file_auth: bool
     sse_heartbeat_seconds: float
 
     @classmethod
@@ -68,5 +69,6 @@ class Settings:
             agy_skip_permissions=_parse_bool(os.getenv("AGY_SKIP_PERMISSIONS"), default=False),
             agy_disable_slash_commands=_parse_bool(os.getenv("AGY_DISABLE_SLASH_COMMANDS"), default=False),
             agy_print_timeout=os.getenv("AGY_PRINT_TIMEOUT", "0s").strip(),
+            agy_headless_file_auth=_parse_bool(os.getenv("AGY_HEADLESS_FILE_AUTH"), default=True),
             sse_heartbeat_seconds=float(os.getenv("SSE_HEARTBEAT_SECONDS", "15")),
         )
