@@ -146,6 +146,9 @@ def _make_settings(tmp_path: Path, agy_bin: str) -> Settings:
         agy_print_timeout="30s",
         agy_headless_file_auth=True,
         sse_heartbeat_seconds=0.5,
+        agy_data_dir=tmp_path / "empty_agy_data",
+        allowed_roots=(tmp_path,),
+        upload_dir=tmp_path / "uploads",
     )
 
 

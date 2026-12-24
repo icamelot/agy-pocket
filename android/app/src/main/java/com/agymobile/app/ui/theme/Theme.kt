@@ -5,13 +5,16 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
 
 private val DarkColors = darkColorScheme(
-    primary = Color(0xFF10A37F),
+    primary = Color(0xFF3186FF),
     onPrimary = Color.White,
-    primaryContainer = Color(0xFF1F3B34),
-    onPrimaryContainer = Color(0xFFD2F7EC),
+    primaryContainer = Color(0xFF1A2F4F),
+    onPrimaryContainer = Color(0xFFD6E6FF),
     secondary = Color(0xFF8E9BA8),
     background = Color(0xFF0F1115),
     onBackground = Color(0xFFECEFF4),
@@ -24,10 +27,10 @@ private val DarkColors = darkColorScheme(
 )
 
 private val LightColors = lightColorScheme(
-    primary = Color(0xFF10A37F),
+    primary = Color(0xFF2563EB),
     onPrimary = Color.White,
-    primaryContainer = Color(0xFFD8F5EC),
-    onPrimaryContainer = Color(0xFF083D2F),
+    primaryContainer = Color(0xFFDBEAFE),
+    onPrimaryContainer = Color(0xFF1E3A8A),
     secondary = Color(0xFF5A6572),
     background = Color(0xFFFFFFFF),
     onBackground = Color(0xFF111418),
@@ -41,11 +44,31 @@ private val LightColors = lightColorScheme(
 
 @Composable
 fun AgyMobileTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
+    themeMode: String = "system",
+    fontScalePreset: String = "normal",
     content: @Composable () -> Unit,
 ) {
-    MaterialTheme(
-        colorScheme = if (darkTheme) DarkColors else LightColors,
-        content = content,
-    )
+    val isDark = when (themeMode) {
+        "dark" -> true
+        "light" -> false
+        else -> isSystemInDarkTheme()
+    }
+    val density = LocalDensity.current
+    val fontMultiplier = when (fontScalePreset) {
+        "small" -> 0.9f
+        "large" -> 1.15f
+        else -> 1.0f
+    }
+
+    CompositionLocalProvider(
+        LocalDensity provides Density(
+            density = density.density,
+            fontScale = density.fontScale * fontMultiplier,
+        )
+    ) {
+        MaterialTheme(
+            colorScheme = if (isDark) DarkColors else LightColors,
+            content = content,
+        )
+    }
 }

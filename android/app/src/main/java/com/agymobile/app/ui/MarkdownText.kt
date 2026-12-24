@@ -1,6 +1,7 @@
 package com.agymobile.app.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -12,12 +13,14 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -35,12 +38,15 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -65,6 +71,45 @@ fun MarkdownText(
                         language = block.language,
                         code = block.code,
                     )
+
+                    is MarkdownBlock.MathBlock -> {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState())
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                            ) {
+                                Text(
+                                    text = block.expression,
+                                    style = MaterialTheme.typography.bodyMedium.copy(
+                                        fontFamily = FontFamily.Serif,
+                                        fontStyle = FontStyle.Italic,
+                                        fontSize = 15.sp,
+                                    ),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                            }
+                        }
+                    }
+
+                    is MarkdownBlock.Table -> MarkdownTableCard(
+                        headers = block.headers,
+                        rows = block.rows,
+                        inlineCodeBg = inlineCodeBg,
+                        linkColor = linkColor,
+                    )
+
+                    is MarkdownBlock.Divider -> {
+                        HorizontalDivider(
+                            modifier = Modifier.padding(vertical = 4.dp),
+                            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
+                        )
+                    }
 
                     is MarkdownBlock.Heading -> {
                         val style = when (block.level) {
@@ -123,7 +168,7 @@ fun MarkdownText(
                                 modifier = Modifier
                                     .width(3.dp)
                                     .height(20.dp)
-                                    .background(MaterialTheme.colorScheme.primary)
+                                    .background(MaterialTheme.colorScheme.primary),
                             )
                             Spacer(modifier = Modifier.width(10.dp))
                             Text(
@@ -143,6 +188,57 @@ fun MarkdownText(
                             text = buildInlineAnnotatedString(display, inlineCodeBg, linkColor),
                             style = MaterialTheme.typography.bodyLarge.copy(lineHeight = 24.sp),
                             color = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MarkdownTableCard(
+    headers: List<String>,
+    rows: List<List<String>>,
+    inlineCodeBg: Color,
+    linkColor: Color,
+) {
+    val borderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
+    val headerBg = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .border(1.dp, borderColor, RoundedCornerShape(10.dp))
+            .horizontalScroll(rememberScrollState()),
+    ) {
+        Column {
+            Row(modifier = Modifier.background(headerBg)) {
+                headers.forEach { header ->
+                    Text(
+                        text = buildInlineAnnotatedString(header, inlineCodeBg, linkColor),
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier
+                            .widthIn(min = 100.dp, max = 240.dp)
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                    )
+                }
+            }
+            rows.forEach { row ->
+                HorizontalDivider(color = borderColor)
+                Row {
+                    val colCount = maxOf(headers.size, row.size)
+                    for (c in 0 until colCount) {
+                        val cell = row.getOrElse(c) { "" }
+                        Text(
+                            text = buildInlineAnnotatedString(cell, inlineCodeBg, linkColor),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier
+                                .widthIn(min = 100.dp, max = 240.dp)
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
                         )
                     }
                 }
@@ -229,7 +325,7 @@ private fun CodeBlockCard(
 }
 
 private val inlineTokenRegex = Regex(
-    pattern = "(`[^`]+`|\\*\\*[^*]+\\*\\*|\\*[^*]+\\*|\\[[^\\]]+\\]\\([^)]+\\))",
+    pattern = "(`[^`]+`|\\*\\*[^*]+\\*\\*|\\*[^*]+\\*|\\$[^$\\n]+\\$|\\[[^\\]]+\\]\\([^)]+\\))",
 )
 
 private fun buildInlineAnnotatedString(
@@ -268,16 +364,39 @@ private fun buildInlineAnnotatedString(
                 }
             }
 
+            token.startsWith("$") && token.endsWith("$") && token.length > 2 -> {
+                withStyle(
+                    SpanStyle(
+                        fontFamily = FontFamily.Serif,
+                        fontStyle = FontStyle.Italic,
+                    )
+                ) {
+                    append(token.substring(1, token.length - 1))
+                }
+            }
+
             token.startsWith("[") -> {
                 val closeBracket = token.indexOf("](")
                 val label = if (closeBracket > 1) token.substring(1, closeBracket) else token
-                withStyle(
-                    SpanStyle(
-                        color = linkColor,
-                        textDecoration = TextDecoration.Underline,
-                    )
-                ) {
-                    append(label)
+                val url = if (closeBracket > 1) token.substring(closeBracket + 2, token.length - 1) else ""
+                if (url.startsWith("http://") || url.startsWith("https://")) {
+                    withLink(
+                        LinkAnnotation.Url(
+                            url = url,
+                            styles = TextLinkStyles(
+                                style = SpanStyle(
+                                    color = linkColor,
+                                    textDecoration = TextDecoration.Underline,
+                                )
+                            ),
+                        )
+                    ) {
+                        append(label)
+                    }
+                } else {
+                    withStyle(SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline)) {
+                        append(label)
+                    }
                 }
             }
 

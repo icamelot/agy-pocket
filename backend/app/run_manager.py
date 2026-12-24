@@ -2,14 +2,16 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 from collections import deque
 from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import Any
 
-from app.agy_runner import build_agy_command, parse_stream_json_line
+from app.agy_runner import RunOverrides, build_agy_command, parse_stream_json_line
+from app.agy_store import AgyLocalStore
 from app.config import Settings
 from app.db import Database
+from app.workspace_fs import PathAccessError, resolve_safe_path
 
 logger = logging.getLogger("agy_mobile.run_manager")
 
@@ -17,8 +19,20 @@ TERMINAL_EVENT_TYPES = {"done", "error", "cancelled"}
 TERMINAL_RUN_STATUSES = {"done", "error", "cancelled"}
 
 
+def format_prompt_with_attachments(prompt: str, attachments: list[dict[str, Any]] | None) -> str:
+    if not attachments:
+        return prompt
+    lines = [prompt.strip(), "", "[Attached local files on server — inspect if relevant:]"]
+    for att in attachments:
+        path = att.get("path") or ""
+        name = att.get("name") or Path(path).name
+        if path:
+            lines.append(f"- {name}: {path}")
+    return "\n".join(lines).strip()
+
+
 class RunManager:
-    """Manages detached background `agy` runs and lossless SSE replay/tailing."""
+    """Manages detached background `agy` runs, lossless SSE replay/tailing, queues, and external watch."""
 
     def __init__(self, settings: Settings, db: Database) -> None:
         self.settings = settings
@@ -48,6 +62,7 @@ class RunManager:
         run_id: str,
         prompt: str,
         agy_conversation_id: str | None,
+        overrides: RunOverrides | None = None,
     ) -> None:
         task = asyncio.create_task(
             self._execute_run(
@@ -55,6 +70,7 @@ class RunManager:
                 run_id=run_id,
                 prompt=prompt,
                 agy_conversation_id=agy_conversation_id,
+                overrides=overrides or RunOverrides(),
             ),
             name=f"agy-run-{run_id}",
         )
@@ -72,6 +88,8 @@ class RunManager:
         payload: dict[str, Any],
         *,
         delta_text: str | None = None,
+        thinking_delta: str | None = None,
+        tool_call: dict[str, str] | None = None,
         final_content: str | None = None,
         final_status: str | None = None,
         error: str | None = None,
@@ -81,6 +99,8 @@ class RunManager:
             event_type,
             payload,
             delta_text=delta_text,
+            thinking_delta=thinking_delta,
+            tool_call=tool_call,
             final_content=final_content,
             final_status=final_status,
             error=error,
@@ -128,32 +148,38 @@ class RunManager:
         run_id: str,
         prompt: str,
         agy_conversation_id: str | None,
+        overrides: RunOverrides,
     ) -> None:
-        cmd = build_agy_command(self.settings, prompt, agy_conversation_id)
+        cmd = build_agy_command(self.settings, prompt, agy_conversation_id, overrides)
+        workdir = self.settings.agy_workdir
+        if overrides.workdir:
+            try:
+                candidate = resolve_safe_path(overrides.workdir, self.settings.resolved_allowed_roots())
+                if candidate.exists() and candidate.is_dir():
+                    workdir = candidate
+            except PathAccessError:
+                logger.warning("Ignoring disallowed workdir override: %s", overrides.workdir)
+
         stderr_tail: deque[str] = deque(maxlen=50)
         accumulated_parts: list[str] = []
+        seen_tools: set[tuple[str, str]] = set()
         saved_conv_id = agy_conversation_id
         terminal_emitted = False
+        completed_successfully = False
         stderr_task: asyncio.Task[None] | None = None
         proc: asyncio.subprocess.Process | None = None
 
         try:
             await self._emit(run_id, "status", {"label": "Starting agy..."})
 
-            proc_env = os.environ.copy()
-            # Under headless systemd services on Linux, desktop GNOME/XFCE keyrings are typically locked.
-            # Marking the session as headless/SSH makes agy use its file-based OAuth token storage.
-            if self.settings.agy_headless_file_auth and not proc_env.get("SSH_CONNECTION"):
-                proc_env["SSH_CONNECTION"] = "127.0.0.1 0 127.0.0.1 22"
-
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
-                cwd=str(self.settings.agy_workdir),
-                env=proc_env,
+                cwd=str(workdir),
+                env=self.settings.subprocess_env(),
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                limit=4 * 1024 * 1024,  # 4 MiB line buffer for large stream-json lines
+                limit=4 * 1024 * 1024,
             )
             self._procs[run_id] = proc
             stderr_task = asyncio.create_task(self._drain_stderr(proc.stderr, stderr_tail))
@@ -187,6 +213,28 @@ class RunManager:
                         "delta",
                         {"text": parsed.text},
                         delta_text=parsed.text,
+                    )
+                elif parsed.kind == "thinking" and parsed.thinking:
+                    await self._emit(
+                        run_id,
+                        "thinking",
+                        {"text": parsed.thinking},
+                        thinking_delta=parsed.thinking,
+                    )
+                elif parsed.kind == "tool" and parsed.tool_name:
+                    tc_key = (parsed.tool_name, parsed.tool_summary or "")
+                    tc_payload = {"name": parsed.tool_name, "summary": parsed.tool_summary or ""}
+                    persist_tc = tc_payload if tc_key not in seen_tools else None
+                    seen_tools.add(tc_key)
+                    await self._emit(
+                        run_id,
+                        "tool",
+                        {
+                            "name": parsed.tool_name,
+                            "summary": parsed.tool_summary or "",
+                            "label": parsed.status_label or parsed.tool_name,
+                        },
+                        tool_call=persist_tc,
                     )
                 elif parsed.kind == "status" and parsed.status_label:
                     await self._emit(
@@ -237,7 +285,6 @@ class RunManager:
                                     delta_text=missing_tail,
                                 )
                             elif len(parsed.final_response) > len(accumulated):
-                                # Fallback if CLI final_response diverged from partial deltas
                                 final_text = parsed.final_response
                                 await self._emit(
                                     run_id,
@@ -263,6 +310,7 @@ class RunManager:
                                 final_status="done",
                             )
                             terminal_emitted = True
+                        completed_successfully = True
                     else:
                         msg = parsed.error_message or f"agy finished with status {status_upper}"
                         err_content = "".join(accumulated_parts) or f"执行失败：{msg}"
@@ -299,6 +347,7 @@ class RunManager:
                             {"conversation_id": saved_conv_id},
                             final_status="done",
                         )
+                        completed_successfully = True
                     else:
                         detail = "\n".join(list(stderr_tail)[-5:]).strip()
                         msg = f"agy exited with code {return_code}" + (f": {detail}" if detail else "")
@@ -326,12 +375,26 @@ class RunManager:
         except FileNotFoundError:
             msg = f"agy binary not found: {self.settings.agy_bin}"
             logger.error(msg)
-            await self._emit(run_id, "error", {"message": msg}, final_status="error", error=msg)
+            await self._emit(
+                run_id,
+                "error",
+                {"message": msg},
+                final_content=f"执行失败：{msg}",
+                final_status="error",
+                error=msg,
+            )
         except Exception as exc:
             logger.exception("Unhandled error during agy run %s", run_id)
             msg = f"Backend execution error: {exc}"
             if not terminal_emitted:
-                await self._emit(run_id, "error", {"message": msg}, final_status="error", error=msg)
+                await self._emit(
+                    run_id,
+                    "error",
+                    {"message": msg},
+                    final_content=f"执行失败：{msg}" if not accumulated_parts else None,
+                    final_status="error",
+                    error=msg,
+                )
         finally:
             if proc is not None and proc.returncode is None:
                 await self._terminate_proc(proc)
@@ -346,8 +409,36 @@ class RunManager:
             self._cancel_requested.discard(run_id)
             await self._publish(run_id, None)
 
+        # Auto-dispatch next queued follow-up message if this turn completed cleanly
+        if completed_successfully:
+            await self._dispatch_next_queued(session_id)
+
+    async def _dispatch_next_queued(self, session_id: str) -> None:
+        async with self.session_lock(session_id):
+            turn = await self.db.pop_and_create_queued_turn(session_id)
+            if turn is None:
+                return
+
+            sc = turn["session_config"]
+            qov = turn.get("queued_overrides") or {}
+            overrides = RunOverrides(
+                workdir=qov.get("workdir") or sc["workdir"],
+                model=qov.get("model") or sc["model"],
+                effort=qov.get("effort") or sc["effort"],
+                mode=qov.get("mode") or sc["mode"],
+                sandbox=qov["sandbox"] if "sandbox" in qov and qov["sandbox"] is not None else sc["sandbox"],
+                add_dirs=qov.get("add_dirs") or sc["add_dirs"],
+            )
+            prompt_text = format_prompt_with_attachments(turn["prompt"], turn.get("attachments"))
+            self.start_run(
+                session_id=session_id,
+                run_id=turn["run"]["id"],
+                prompt=prompt_text,
+                agy_conversation_id=turn["agy_conversation_id"],
+                overrides=overrides,
+            )
+
     async def cancel_run(self, run_id: str) -> bool:
-        """Request cancellation of a running task. Returns True if run was active."""
         run = await self.db.get_run(run_id)
         if run["status"] != "running":
             return False
@@ -359,7 +450,6 @@ class RunManager:
 
         task = self._tasks.get(run_id)
         if task is not None and not task.done():
-            # Wait briefly for graceful loop exit before hard-cancelling the task (avoids mid-DB interrupts).
             try:
                 await asyncio.wait_for(asyncio.shield(task), timeout=2.0)
             except asyncio.TimeoutError:
@@ -371,7 +461,6 @@ class RunManager:
             except asyncio.CancelledError:
                 pass
         else:
-            # No live task found even though DB says running; clean up DB state directly.
             await self._emit(
                 run_id,
                 "cancelled",
@@ -387,8 +476,6 @@ class RunManager:
             await self.cancel_run(active["id"])
 
     async def subscribe(self, run_id: str, after_seq: int = 0) -> AsyncIterator[dict[str, Any]]:
-        """Yield sequenced events after `after_seq`, seamlessly transitioning from DB replay to live tail."""
-        # Verify run exists first
         await self.db.get_run(run_id)
 
         queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
@@ -396,7 +483,6 @@ class RunManager:
         last_sent_seq = after_seq
 
         try:
-            # 1. Replay persisted events after cursor
             historical = await self.db.get_events_after(run_id, after_seq)
             for ev in historical:
                 if ev["seq"] > last_sent_seq:
@@ -405,7 +491,6 @@ class RunManager:
                     if ev["event_type"] in TERMINAL_EVENT_TYPES:
                         return
 
-            # 2. Check if run already finished before subscription attached
             current = await self.db.get_run(run_id)
             if current["status"] in TERMINAL_RUN_STATUSES:
                 catchup = await self.db.get_events_after(run_id, last_sent_seq)
@@ -415,7 +500,6 @@ class RunManager:
                         yield ev
                 return
 
-            # 3. Tail live queue with periodic heartbeat
             while True:
                 try:
                     ev = await asyncio.wait_for(
@@ -427,7 +511,6 @@ class RunManager:
                     continue
 
                 if ev is None:
-                    # Run finished; flush any remaining events persisted right before close
                     catchup = await self.db.get_events_after(run_id, last_sent_seq)
                     for missed in catchup:
                         if missed["seq"] > last_sent_seq:
@@ -448,6 +531,57 @@ class RunManager:
                 subs.discard(queue)
                 if not subs:
                     self._subscribers.pop(run_id, None)
+
+    async def watch_external_conversation(
+        self,
+        conv_id: str,
+        store: AgyLocalStore,
+        *,
+        poll_interval: float = 1.2,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Live-tail an externally running desktop `agy` conversation via transcript.jsonl."""
+        last_signature: tuple[int, int, int] | None = None
+        last_heartbeat = 0.0
+        loop = asyncio.get_running_loop()
+
+        while True:
+            meta = await asyncio.to_thread(store.get_conversation_meta, conv_id)
+            tpath = store.transcript_path(conv_id)
+            stat_mtime, stat_size = 0, 0
+            try:
+                st = tpath.stat()
+                stat_mtime, stat_size = int(st.st_mtime_ns), int(st.st_size)
+            except OSError:
+                pass
+            messages, line_count = await asyncio.to_thread(store.read_transcript, conv_id)
+            is_running = bool(meta and meta["is_external_running"])
+            sig = (stat_mtime, stat_size, line_count)
+
+            if sig != last_signature:
+                last_signature = sig
+                yield {
+                    "event_type": "external_snapshot",
+                    "payload": {
+                        "conversation_id": conv_id,
+                        "is_external_running": is_running,
+                        "line_count": line_count,
+                        "messages": messages,
+                    },
+                }
+
+            if not is_running:
+                yield {
+                    "event_type": "done",
+                    "payload": {"conversation_id": conv_id, "is_external_running": False},
+                }
+                return
+
+            now = loop.time()
+            if now - last_heartbeat >= self.settings.sse_heartbeat_seconds:
+                last_heartbeat = now
+                yield {"heartbeat": True}
+
+            await asyncio.sleep(poll_interval)
 
     async def shutdown(self) -> None:
         run_ids = list(self._tasks.keys())

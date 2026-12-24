@@ -7,16 +7,26 @@ sealed interface MarkdownBlock {
         val isClosed: Boolean,
     ) : MarkdownBlock
 
+    data class MathBlock(val expression: String) : MarkdownBlock
+    data class Table(val headers: List<String>, val rows: List<List<String>>) : MarkdownBlock
     data class Heading(val level: Int, val text: String) : MarkdownBlock
     data class BulletItem(val text: String) : MarkdownBlock
     data class OrderedItem(val marker: String, val text: String) : MarkdownBlock
     data class Quote(val text: String) : MarkdownBlock
+    data class Divider(val raw: String = "---") : MarkdownBlock
     data class Paragraph(val text: String) : MarkdownBlock
 }
 
 object MarkdownParser {
     private val orderedRegex = Regex("^(\\d+\\.)\\s+(.*)$")
     private val headingRegex = Regex("^(#{1,4})\\s+(.*)$")
+    private val dividerRegex = Regex("^([-*_]{3,})\\s*$")
+    private val tableSepRegex = Regex("^\\|?\\s*:?-+:?\\s*(\\|\\s*:?-+:?\\s*)+\\|?$")
+
+    private fun splitTableRow(line: String): List<String> {
+        val trimmed = line.trim().removePrefix("|").removeSuffix("|")
+        return trimmed.split("|").map { it.trim() }
+    }
 
     fun parse(markdown: String): List<MarkdownBlock> {
         if (markdown.isEmpty()) return emptyList()
@@ -62,8 +72,56 @@ object MarkdownParser {
                 continue
             }
 
+            // Display math block $$...$$
+            if (trimmed.startsWith("$$")) {
+                flushParagraph()
+                if (trimmed.length > 4 && trimmed.endsWith("$$")) {
+                    blocks.add(MarkdownBlock.MathBlock(trimmed.removePrefix("$$").removeSuffix("$$").trim()))
+                    i++
+                } else {
+                    val mathLines = mutableListOf<String>()
+                    val firstRest = trimmed.removePrefix("$$").trim()
+                    if (firstRest.isNotEmpty()) mathLines.add(firstRest)
+                    i++
+                    while (i < lines.size) {
+                        val t = lines[i].trim()
+                        if (t.endsWith("$$")) {
+                            val before = t.removeSuffix("$$").trim()
+                            if (before.isNotEmpty()) mathLines.add(before)
+                            i++
+                            break
+                        }
+                        mathLines.add(lines[i])
+                        i++
+                    }
+                    blocks.add(MarkdownBlock.MathBlock(mathLines.joinToString("\n").trim()))
+                }
+                continue
+            }
+
             if (line.isBlank()) {
                 flushParagraph()
+                i++
+                continue
+            }
+
+            // Markdown table: header | header followed by |---|---|
+            if (line.contains("|") && i + 1 < lines.size && tableSepRegex.matches(lines[i + 1].trim())) {
+                flushParagraph()
+                val headers = splitTableRow(line)
+                i += 2
+                val rows = mutableListOf<List<String>>()
+                while (i < lines.size && lines[i].contains("|") && lines[i].isNotBlank()) {
+                    rows.add(splitTableRow(lines[i]))
+                    i++
+                }
+                blocks.add(MarkdownBlock.Table(headers = headers, rows = rows))
+                continue
+            }
+
+            if (dividerRegex.matches(trimmed)) {
+                flushParagraph()
+                blocks.add(MarkdownBlock.Divider())
                 i++
                 continue
             }
@@ -81,7 +139,7 @@ object MarkdownParser {
                 continue
             }
 
-            if (trimmed.startsWith("> ")) {
+            if (trimmed.startsWith(">")) {
                 flushParagraph()
                 val quoteLines = mutableListOf<String>()
                 while (i < lines.size && lines[i].trimStart().startsWith(">")) {

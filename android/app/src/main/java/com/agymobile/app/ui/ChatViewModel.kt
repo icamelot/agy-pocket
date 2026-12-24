@@ -5,16 +5,31 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.agymobile.app.data.AgyApiClient
 import com.agymobile.app.data.AppSettings
+import com.agymobile.app.data.ArtifactItemDto
+import com.agymobile.app.data.AttachmentDto
+import com.agymobile.app.data.CommandItem
+import com.agymobile.app.data.CreateSessionRequest
+import com.agymobile.app.data.FileSearchItem
 import com.agymobile.app.data.MessageDto
+import com.agymobile.app.data.ModelOption
+import com.agymobile.app.data.ProjectDto
+import com.agymobile.app.data.QueuedMessageDto
 import com.agymobile.app.data.RunDto
+import com.agymobile.app.data.SendMessageRequest
+import com.agymobile.app.data.ServerProfile
 import com.agymobile.app.data.SessionSummary
 import com.agymobile.app.data.SettingsStore
 import com.agymobile.app.data.SseEvent
+import com.agymobile.app.data.ToolCallSummary
+import com.agymobile.app.data.UpdateSessionRequest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
@@ -27,14 +42,43 @@ sealed interface ConnectionTestState {
     data class Failure(val message: String) : ConnectionTestState
 }
 
+enum class FolderPickerTarget {
+    NEW_PROJECT,
+    SESSION_WORKDIR,
+    SESSION_ADD_DIR,
+}
+
 data class ChatUiState(
     val settings: AppSettings = AppSettings(),
     val showSettings: Boolean = false,
+    val projects: List<ProjectDto> = emptyList(),
+    val defaultWorkdir: String = "",
     val sessions: List<SessionSummary> = emptyList(),
+    val searchQuery: String = "",
+    val activeFilter: SessionFilter = SessionFilter.ALL,
+    val includeSubagents: Boolean = false,
     val currentSessionId: String? = null,
     val currentSessionTitle: String = "新对话",
+    val currentAgyConversationId: String? = null,
+    val currentWorkdir: String = "",
+    val currentAddDirs: List<String> = emptyList(),
+    val currentModel: String = "",
+    val currentMode: String = "",
+    val currentEffort: String = "",
+    val currentSandbox: Boolean? = null,
+    val currentPinned: Boolean = false,
+    val currentSource: String = "mobile",
     val messages: List<MessageDto> = emptyList(),
     val activeRun: RunDto? = null,
+    val isExternalRunning: Boolean = false,
+    val queuedMessages: List<QueuedMessageDto> = emptyList(),
+    val pendingAttachments: List<AttachmentDto> = emptyList(),
+    val isUploadingAttachment: Boolean = false,
+    val artifactsCount: Int = 0,
+    val subagentsCount: Int = 0,
+    val availableModels: List<ModelOption> = emptyList(),
+    val availableCommands: List<CommandItem> = emptyList(),
+    val fileSuggestions: List<FileSearchItem> = emptyList(),
     val isLoadingSessions: Boolean = false,
     val isLoadingSession: Boolean = false,
     val isSending: Boolean = false,
@@ -42,6 +86,10 @@ data class ChatUiState(
     val liveStatusLabel: String? = null,
     val errorBanner: String? = null,
     val testConnectionState: ConnectionTestState = ConnectionTestState.Idle,
+    val folderPicker: FolderPickerState = FolderPickerState(),
+    val showParamsSheet: Boolean = false,
+    val auxiliary: AuxiliaryState = AuxiliaryState(),
+    val usageEnv: UsageEnvState = UsageEnvState(),
 )
 
 class ChatViewModel(
@@ -52,9 +100,14 @@ class ChatViewModel(
     private val _uiState = MutableStateFlow(ChatUiState())
     val uiState: StateFlow<ChatUiState> = _uiState.asStateFlow()
 
+    private val _completionEvents = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    val completionEvents: SharedFlow<String> = _completionEvents.asSharedFlow()
+
     private var streamJob: Job? = null
     private var syncJob: Job? = null
-    private var attachedRunId: String? = null
+    private var searchJob: Job? = null
+    private var mentionJob: Job? = null
+    private var folderPickerTarget: FolderPickerTarget = FolderPickerTarget.SESSION_WORKDIR
     private var sessionEpoch: Long = 0L
     private var initialized = false
 
@@ -78,19 +131,16 @@ class ChatViewModel(
             if (initial.isConfigured) {
                 val epoch = nextSessionEpoch()
                 syncJob = viewModelScope.launch {
-                    bootstrapSession(preferredSessionId = initial.lastSessionId.ifBlank { null }, epoch = epoch)
+                    bootstrapAll(preferredSessionId = initial.lastSessionId.ifBlank { null }, epoch = epoch)
                 }
             }
         }
     }
 
+    // --- Settings & Profiles ---
+
     fun openSettings() {
-        _uiState.update {
-            it.copy(
-                showSettings = true,
-                testConnectionState = ConnectionTestState.Idle,
-            )
-        }
+        _uiState.update { it.copy(showSettings = true, testConnectionState = ConnectionTestState.Idle) }
     }
 
     fun closeSettings() {
@@ -114,7 +164,7 @@ class ChatViewModel(
                     _uiState.update {
                         it.copy(
                             testConnectionState = ConnectionTestState.Success(
-                                "连接成功 (${elapsed}ms) · 模式: ${ping.agyMode}"
+                                "连接成功 (${elapsed}ms) · v${ping.version.ifBlank { "0.2" }} · 模式: ${ping.agyMode}"
                             )
                         )
                     }
@@ -132,9 +182,9 @@ class ChatViewModel(
         }
     }
 
-    fun saveSettings(serverUrl: String, authToken: String) {
+    fun saveSettings(serverUrl: String, authToken: String, profileName: String? = null) {
         viewModelScope.launch {
-            settingsStore.saveConnection(serverUrl, authToken)
+            settingsStore.saveConnection(serverUrl, authToken, profileName)
             val updated = settingsStore.settingsFlow.first()
             _uiState.update {
                 it.copy(
@@ -148,13 +198,49 @@ class ChatViewModel(
                 val epoch = nextSessionEpoch()
                 cancelStreamJob()
                 syncJob = viewModelScope.launch {
-                    bootstrapSession(preferredSessionId = updated.lastSessionId.ifBlank { null }, epoch = epoch)
+                    bootstrapAll(preferredSessionId = updated.lastSessionId.ifBlank { null }, epoch = epoch)
                 }
             }
         }
     }
 
-    /** Called automatically when the Activity resumes after backgrounding or screen unlock. */
+    fun selectServerProfile(profile: ServerProfile) {
+        viewModelScope.launch {
+            settingsStore.selectProfile(profile)
+            val updated = settingsStore.settingsFlow.first()
+            _uiState.update {
+                it.copy(
+                    settings = updated,
+                    showSettings = false,
+                    errorBanner = null,
+                )
+            }
+            val epoch = nextSessionEpoch()
+            cancelStreamJob()
+            syncJob = viewModelScope.launch {
+                bootstrapAll(preferredSessionId = null, epoch = epoch)
+            }
+        }
+    }
+
+    fun deleteServerProfile(profileId: String) {
+        viewModelScope.launch {
+            settingsStore.deleteProfile(profileId)
+            val updated = settingsStore.settingsFlow.first()
+            _uiState.update { it.copy(settings = updated) }
+        }
+    }
+
+    fun saveAppearance(themeMode: String, fontScale: String, notifyOnComplete: Boolean) {
+        viewModelScope.launch {
+            settingsStore.saveAppearance(themeMode, fontScale, notifyOnComplete)
+            val updated = settingsStore.settingsFlow.first()
+            _uiState.update { it.copy(settings = updated) }
+        }
+    }
+
+    // --- Lifecycle & Bootstrap ---
+
     fun onAppResumed() {
         if (!initialized) return
         val state = _uiState.value
@@ -162,13 +248,13 @@ class ChatViewModel(
         val epoch = sessionEpoch
         syncJob?.cancel()
         syncJob = viewModelScope.launch {
-            refreshSessionsQuietly()
+            refreshSidebarQuietly()
             if (epoch != sessionEpoch) return@launch
             val currentId = _uiState.value.currentSessionId
             if (currentId != null) {
                 syncSessionFromServer(currentId, silent = true, epoch = epoch)
             } else {
-                bootstrapSession(preferredSessionId = state.settings.lastSessionId.ifBlank { null }, epoch = epoch)
+                bootstrapAll(preferredSessionId = state.settings.lastSessionId.ifBlank { null }, epoch = epoch)
             }
         }
     }
@@ -179,7 +265,7 @@ class ChatViewModel(
         val epoch = sessionEpoch
         syncJob?.cancel()
         syncJob = viewModelScope.launch {
-            refreshSessionsQuietly()
+            refreshSidebarQuietly()
             if (epoch != sessionEpoch) return@launch
             val id = _uiState.value.currentSessionId
             if (id != null) {
@@ -188,12 +274,42 @@ class ChatViewModel(
         }
     }
 
-    private suspend fun bootstrapSession(preferredSessionId: String?, epoch: Long) {
+    private suspend fun bootstrapAll(preferredSessionId: String?, epoch: Long) {
         val settings = _uiState.value.settings
         if (!settings.isConfigured) return
 
         _uiState.update { it.copy(isLoadingSessions = true, errorBanner = null) }
-        val listResult = api.listSessions(settings.serverUrl, settings.authToken)
+
+        // Load metadata (models, commands, projects) in background without blocking chat
+        viewModelScope.launch {
+            api.getModels(settings.serverUrl, settings.authToken).onSuccess { models ->
+                _uiState.update { it.copy(availableModels = models) }
+            }
+        }
+        viewModelScope.launch {
+            api.getCommands(settings.serverUrl, settings.authToken).onSuccess { cmds ->
+                _uiState.update { it.copy(availableCommands = cmds) }
+            }
+        }
+        api.listProjects(settings.serverUrl, settings.authToken).onSuccess { projResp ->
+            _uiState.update {
+                it.copy(
+                    projects = projResp.projects,
+                    defaultWorkdir = projResp.defaultWorkdir,
+                    currentWorkdir = it.currentWorkdir.ifBlank { projResp.defaultWorkdir },
+                )
+            }
+        }
+
+        val state = _uiState.value
+        val listResult = api.listSessions(
+            serverUrl = settings.serverUrl,
+            token = settings.authToken,
+            query = state.searchQuery.ifBlank { null },
+            status = if (state.activeFilter == SessionFilter.RUNNING) "running" else null,
+            pinnedOnly = state.activeFilter == SessionFilter.PINNED,
+            includeSubagents = state.includeSubagents,
+        )
         if (epoch != sessionEpoch) return
         listResult.fold(
             onSuccess = { sessions ->
@@ -207,8 +323,11 @@ class ChatViewModel(
                         it.copy(
                             currentSessionId = null,
                             currentSessionTitle = "新对话",
+                            currentAgyConversationId = null,
                             messages = emptyList(),
                             activeRun = null,
+                            isExternalRunning = false,
+                            queuedMessages = emptyList(),
                             liveStatusLabel = null,
                         )
                     }
@@ -225,24 +344,273 @@ class ChatViewModel(
         )
     }
 
-    private suspend fun refreshSessionsQuietly() {
-        val settings = _uiState.value.settings
+    private suspend fun refreshSidebarQuietly() {
+        val state = _uiState.value
+        val settings = state.settings
         if (!settings.isConfigured) return
-        api.listSessions(settings.serverUrl, settings.authToken).onSuccess { sessions ->
+
+        api.listProjects(settings.serverUrl, settings.authToken).onSuccess { projResp ->
+            _uiState.update {
+                it.copy(
+                    projects = projResp.projects,
+                    defaultWorkdir = projResp.defaultWorkdir,
+                    currentWorkdir = it.currentWorkdir.ifBlank { projResp.defaultWorkdir },
+                )
+            }
+        }
+        api.listSessions(
+            serverUrl = settings.serverUrl,
+            token = settings.authToken,
+            query = state.searchQuery.ifBlank { null },
+            status = if (state.activeFilter == SessionFilter.RUNNING) "running" else null,
+            pinnedOnly = state.activeFilter == SessionFilter.PINNED,
+            includeSubagents = state.includeSubagents,
+        ).onSuccess { sessions ->
             _uiState.update { it.copy(sessions = sessions) }
         }
     }
 
-    fun createNewSession() {
+    // --- Sidebar Search & Filters ---
+
+    fun onSearchQueryChanged(query: String) {
+        _uiState.update { it.copy(searchQuery = query) }
+        searchJob?.cancel()
+        searchJob = viewModelScope.launch {
+            delay(220)
+            refreshSidebarQuietly()
+        }
+    }
+
+    fun onFilterChanged(filter: SessionFilter) {
+        _uiState.update { it.copy(activeFilter = filter) }
+        viewModelScope.launch { refreshSidebarQuietly() }
+    }
+
+    fun onToggleSubagents() {
+        _uiState.update { it.copy(includeSubagents = !it.includeSubagents) }
+        viewModelScope.launch { refreshSidebarQuietly() }
+    }
+
+    // --- Folder Picker & Create Folder ---
+
+    fun openFolderPicker(target: FolderPickerTarget, initialPath: String? = null) {
+        folderPickerTarget = target
+        val title = when (target) {
+            FolderPickerTarget.NEW_PROJECT -> "选择或新建项目文件夹"
+            FolderPickerTarget.SESSION_WORKDIR -> "指定运行目录 (cwd)"
+            FolderPickerTarget.SESSION_ADD_DIR -> "选择附加挂载目录 (--add-dir)"
+        }
+        val confirm = when (target) {
+            FolderPickerTarget.NEW_PROJECT -> "添加为项目并新建对话"
+            FolderPickerTarget.SESSION_WORKDIR -> "设为运行目录"
+            FolderPickerTarget.SESSION_ADD_DIR -> "挂载此目录"
+        }
+        _uiState.update {
+            it.copy(
+                folderPicker = FolderPickerState(
+                    visible = true,
+                    title = title,
+                    confirmLabel = confirm,
+                    isLoading = true,
+                )
+            )
+        }
+        val startPath = initialPath?.ifBlank { null }
+            ?: _uiState.value.currentWorkdir.ifBlank { null }
+            ?: _uiState.value.defaultWorkdir.ifBlank { null }
+        navigateFolderPicker(startPath)
+    }
+
+    fun navigateFolderPicker(path: String?) {
+        val settings = _uiState.value.settings
+        if (!settings.isConfigured) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(folderPicker = it.folderPicker.copy(isLoading = true, error = null)) }
+            api.listDirectory(settings.serverUrl, settings.authToken, path).fold(
+                onSuccess = { listing ->
+                    _uiState.update {
+                        it.copy(folderPicker = it.folderPicker.copy(isLoading = false, listing = listing, error = null))
+                    }
+                },
+                onFailure = { err ->
+                    _uiState.update {
+                        it.copy(folderPicker = it.folderPicker.copy(isLoading = false, error = err.message ?: "无法读取目录"))
+                    }
+                },
+            )
+        }
+    }
+
+    fun createFolderInPicker(parentPath: String, folderName: String) {
+        val settings = _uiState.value.settings
+        if (!settings.isConfigured) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(folderPicker = it.folderPicker.copy(isLoading = true, error = null)) }
+            api.createDirectory(settings.serverUrl, settings.authToken, parentPath, folderName).fold(
+                onSuccess = { created ->
+                    // Automatically enter the newly created folder
+                    navigateFolderPicker(created.path)
+                },
+                onFailure = { err ->
+                    _uiState.update {
+                        it.copy(folderPicker = it.folderPicker.copy(isLoading = false, error = err.message ?: "创建文件夹失败"))
+                    }
+                },
+            )
+        }
+    }
+
+    fun confirmFolderSelection(selectedPath: String) {
+        val settings = _uiState.value.settings
+        _uiState.update { it.copy(folderPicker = it.folderPicker.copy(visible = false)) }
+        when (folderPickerTarget) {
+            FolderPickerTarget.NEW_PROJECT -> {
+                viewModelScope.launch {
+                    api.createProject(settings.serverUrl, settings.authToken, selectedPath)
+                    refreshSidebarQuietly()
+                    createNewSession(workdir = selectedPath)
+                }
+            }
+
+            FolderPickerTarget.SESSION_WORKDIR -> {
+                _uiState.update { it.copy(currentWorkdir = selectedPath) }
+                val sid = _uiState.value.currentSessionId
+                if (sid != null) {
+                    viewModelScope.launch {
+                        api.updateSession(
+                            settings.serverUrl,
+                            settings.authToken,
+                            sid,
+                            UpdateSessionRequest(workdir = selectedPath),
+                        ).onSuccess { updated ->
+                            _uiState.update { it.copy(currentSessionId = updated.id, currentWorkdir = updated.workdir) }
+                            refreshSidebarQuietly()
+                        }
+                    }
+                }
+            }
+
+            FolderPickerTarget.SESSION_ADD_DIR -> {
+                val updatedList = (_uiState.value.currentAddDirs + selectedPath).distinct()
+                _uiState.update { it.copy(currentAddDirs = updatedList) }
+                val sid = _uiState.value.currentSessionId
+                if (sid != null) {
+                    viewModelScope.launch {
+                        api.updateSession(
+                            settings.serverUrl,
+                            settings.authToken,
+                            sid,
+                            UpdateSessionRequest(addDirs = updatedList),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun dismissFolderPicker() {
+        _uiState.update { it.copy(folderPicker = it.folderPicker.copy(visible = false)) }
+    }
+
+    fun removeAddDir(dir: String) {
+        val updatedList = _uiState.value.currentAddDirs.filterNot { it == dir }
+        _uiState.update { it.copy(currentAddDirs = updatedList) }
+        val sid = _uiState.value.currentSessionId ?: return
+        val settings = _uiState.value.settings
+        viewModelScope.launch {
+            api.updateSession(settings.serverUrl, settings.authToken, sid, UpdateSessionRequest(addDirs = updatedList))
+        }
+    }
+
+    // --- Session Params Sheet ---
+
+    fun openParamsSheet() {
+        _uiState.update { it.copy(showParamsSheet = true) }
+        val settings = _uiState.value.settings
+        if (settings.isConfigured && _uiState.value.availableModels.isEmpty()) {
+            viewModelScope.launch {
+                api.getModels(settings.serverUrl, settings.authToken).onSuccess { models ->
+                    _uiState.update { it.copy(availableModels = models) }
+                }
+            }
+        }
+    }
+
+    fun dismissParamsSheet() {
+        _uiState.update { it.copy(showParamsSheet = false) }
+    }
+
+    fun applySessionParams(
+        title: String,
+        model: String,
+        mode: String,
+        effort: String,
+        sandbox: Boolean?,
+        pinned: Boolean,
+    ) {
+        _uiState.update {
+            it.copy(
+                currentSessionTitle = title.ifBlank { it.currentSessionTitle },
+                currentModel = model,
+                currentMode = mode,
+                currentEffort = effort,
+                currentSandbox = sandbox,
+                currentPinned = pinned,
+            )
+        }
+        val sid = _uiState.value.currentSessionId ?: return
+        val settings = _uiState.value.settings
+        viewModelScope.launch {
+            api.updateSession(
+                settings.serverUrl,
+                settings.authToken,
+                sid,
+                UpdateSessionRequest(
+                    title = title.ifBlank { null },
+                    model = model,
+                    mode = mode,
+                    effort = effort,
+                    sandbox = sandbox,
+                    pinned = pinned,
+                ),
+            ).onSuccess { updated ->
+                _uiState.update {
+                    it.copy(
+                        currentSessionId = updated.id,
+                        currentSessionTitle = updated.title,
+                        currentPinned = updated.pinned,
+                    )
+                }
+                refreshSidebarQuietly()
+            }
+        }
+    }
+
+    // --- Session Lifecycle ---
+
+    fun createNewSession(workdir: String? = null) {
         val settings = _uiState.value.settings
         if (!settings.isConfigured) {
             openSettings()
             return
         }
+        val targetWorkdir = workdir?.ifBlank { null }
+            ?: _uiState.value.currentWorkdir.ifBlank { null }
+            ?: _uiState.value.defaultWorkdir.ifBlank { null }
         val epoch = nextSessionEpoch()
         cancelStreamJob()
         syncJob = viewModelScope.launch {
-            api.createSession(settings.serverUrl, settings.authToken).fold(
+            api.createSession(
+                settings.serverUrl,
+                settings.authToken,
+                CreateSessionRequest(
+                    workdir = targetWorkdir,
+                    model = _uiState.value.currentModel.ifBlank { null },
+                    effort = _uiState.value.currentEffort.ifBlank { null },
+                    mode = _uiState.value.currentMode.ifBlank { null },
+                    sandbox = _uiState.value.currentSandbox,
+                ),
+            ).fold(
                 onSuccess = { created ->
                     if (epoch != sessionEpoch) return@launch
                     settingsStore.saveLastSessionId(created.id)
@@ -251,13 +619,23 @@ class ChatViewModel(
                             sessions = listOf(created) + state.sessions.filterNot { it.id == created.id },
                             currentSessionId = created.id,
                             currentSessionTitle = created.title,
+                            currentAgyConversationId = created.agyConversationId,
+                            currentWorkdir = created.workdir,
+                            currentAddDirs = created.addDirs,
+                            currentPinned = created.pinned,
+                            currentSource = created.source,
                             messages = emptyList(),
                             activeRun = null,
+                            isExternalRunning = false,
+                            queuedMessages = emptyList(),
+                            artifactsCount = 0,
+                            subagentsCount = 0,
                             liveStatusLabel = null,
                             isReconnecting = false,
                             errorBanner = null,
                         )
                     }
+                    refreshSidebarQuietly()
                 },
                 onFailure = { err ->
                     if (epoch != sessionEpoch) return@launch
@@ -270,11 +648,29 @@ class ChatViewModel(
     fun selectSession(sessionId: String) {
         val epoch = nextSessionEpoch()
         val isSame = sessionId == _uiState.value.currentSessionId && _uiState.value.messages.isNotEmpty()
-        if (!isSame) {
-            cancelStreamJob()
-        }
+        if (!isSame) cancelStreamJob()
         syncJob = viewModelScope.launch {
             syncSessionFromServer(sessionId, silent = isSame, epoch = epoch)
+        }
+    }
+
+    fun togglePinSession(session: SessionSummary) {
+        val settings = _uiState.value.settings
+        if (!settings.isConfigured) return
+        viewModelScope.launch {
+            api.updateSession(
+                settings.serverUrl,
+                settings.authToken,
+                session.id,
+                UpdateSessionRequest(pinned = !session.pinned),
+            ).onSuccess {
+                refreshSidebarQuietly()
+                if (_uiState.value.currentSessionId == session.id) {
+                    _uiState.update { it.copy(currentPinned = !session.pinned) }
+                }
+            }.onFailure { err ->
+                _uiState.update { it.copy(errorBanner = err.message ?: "操作失败") }
+            }
         }
     }
 
@@ -300,8 +696,11 @@ class ChatViewModel(
                                 it.copy(
                                     currentSessionId = null,
                                     currentSessionTitle = "新对话",
+                                    currentAgyConversationId = null,
                                     messages = emptyList(),
                                     activeRun = null,
+                                    isExternalRunning = false,
+                                    queuedMessages = emptyList(),
                                     liveStatusLabel = null,
                                 )
                             }
@@ -315,89 +714,197 @@ class ChatViewModel(
         }
     }
 
-    fun sendMessage(rawPrompt: String) {
+    // --- Attachments & @ File Mention Search ---
+
+    fun uploadAttachment(fileName: String, mimeType: String, bytes: ByteArray) {
+        val settings = _uiState.value.settings
+        if (!settings.isConfigured) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isUploadingAttachment = true, errorBanner = null) }
+            api.uploadFile(settings.serverUrl, settings.authToken, fileName, mimeType, bytes).fold(
+                onSuccess = { att ->
+                    _uiState.update {
+                        it.copy(
+                            isUploadingAttachment = false,
+                            pendingAttachments = it.pendingAttachments + att,
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    _uiState.update {
+                        it.copy(
+                            isUploadingAttachment = false,
+                            errorBanner = err.message ?: "附件上传失败",
+                        )
+                    }
+                },
+            )
+        }
+    }
+
+    fun reportError(message: String) {
+        _uiState.update { it.copy(errorBanner = message) }
+    }
+
+    fun removePendingAttachment(path: String) {
+        _uiState.update { it.copy(pendingAttachments = it.pendingAttachments.filterNot { a -> a.path == path }) }
+    }
+
+    fun queryFileMentions(query: String) {
+        val settings = _uiState.value.settings
+        if (!settings.isConfigured) return
+        mentionJob?.cancel()
+        mentionJob = viewModelScope.launch {
+            delay(150)
+            val wd = _uiState.value.currentWorkdir.ifBlank { _uiState.value.defaultWorkdir }
+            api.searchFiles(settings.serverUrl, settings.authToken, wd.ifBlank { null }, query).onSuccess { items ->
+                _uiState.update { it.copy(fileSuggestions = items) }
+            }
+        }
+    }
+
+    fun clearFileMentions() {
+        mentionJob?.cancel()
+        _uiState.update { it.copy(fileSuggestions = emptyList()) }
+    }
+
+    // --- Send, Queue & Cancel ---
+
+    fun sendMessage(rawPrompt: String, queueIfBusy: Boolean = false) {
         val prompt = rawPrompt.trim()
         if (prompt.isEmpty()) return
-        val settings = _uiState.value.settings
+        val state = _uiState.value
+        val settings = state.settings
         if (!settings.isConfigured) {
             openSettings()
             return
         }
-        if (_uiState.value.isSending || _uiState.value.activeRun != null) return
+        if (state.isSending) return
+        val isBusy = state.activeRun != null
+        if (isBusy && !queueIfBusy) return
 
-        val epoch = nextSessionEpoch()
+        val attachmentsToSend = state.pendingAttachments
+        val epoch = if (isBusy) sessionEpoch else nextSessionEpoch()
+
         viewModelScope.launch {
-            _uiState.update { it.copy(isSending = true, errorBanner = null) }
+            _uiState.update { it.copy(isSending = true, errorBanner = null, fileSuggestions = emptyList()) }
 
             val sessionId = _uiState.value.currentSessionId ?: run {
-                val created = api.createSession(settings.serverUrl, settings.authToken)
-                    .getOrElse { err ->
-                        if (epoch == sessionEpoch) {
-                            _uiState.update {
-                                it.copy(
-                                    isSending = false,
-                                    errorBanner = err.message ?: "创建会话失败",
-                                )
-                            }
-                        }
-                        return@launch
+                val created = api.createSession(
+                    settings.serverUrl,
+                    settings.authToken,
+                    CreateSessionRequest(
+                        workdir = _uiState.value.currentWorkdir.ifBlank { null },
+                        model = _uiState.value.currentModel.ifBlank { null },
+                        effort = _uiState.value.currentEffort.ifBlank { null },
+                        mode = _uiState.value.currentMode.ifBlank { null },
+                        sandbox = _uiState.value.currentSandbox,
+                        addDirs = _uiState.value.currentAddDirs.ifEmpty { null },
+                    ),
+                ).getOrElse { err ->
+                    if (epoch == sessionEpoch) {
+                        _uiState.update { it.copy(isSending = false, errorBanner = err.message ?: "创建会话失败") }
                     }
+                    return@launch
+                }
                 if (epoch != sessionEpoch) {
                     _uiState.update { it.copy(isSending = false) }
                     return@launch
                 }
                 settingsStore.saveLastSessionId(created.id)
-                _uiState.update { state ->
-                    state.copy(
+                _uiState.update { st ->
+                    st.copy(
                         currentSessionId = created.id,
                         currentSessionTitle = created.title,
-                        sessions = listOf(created) + state.sessions.filterNot { it.id == created.id },
+                        currentWorkdir = created.workdir,
+                        sessions = listOf(created) + st.sessions.filterNot { it.id == created.id },
                     )
                 }
                 created.id
             }
 
-            api.sendMessage(settings.serverUrl, settings.authToken, sessionId, prompt).fold(
+            val req = SendMessageRequest(
+                content = prompt,
+                attachments = attachmentsToSend,
+                workdir = _uiState.value.currentWorkdir.ifBlank { null },
+                model = _uiState.value.currentModel.ifBlank { null },
+                effort = _uiState.value.currentEffort.ifBlank { null },
+                mode = _uiState.value.currentMode.ifBlank { null },
+                sandbox = _uiState.value.currentSandbox,
+                addDirs = _uiState.value.currentAddDirs.ifEmpty { null },
+                queueIfBusy = queueIfBusy,
+            )
+
+            api.sendMessage(settings.serverUrl, settings.authToken, sessionId, req).fold(
                 onSuccess = { response ->
                     if (epoch != sessionEpoch) {
                         _uiState.update { it.copy(isSending = false) }
                         return@launch
                     }
-                    _uiState.update { state ->
-                        val updatedMessages = (state.messages + response.userMessage + response.assistantMessage)
-                            .distinctBy { it.id }
-                        state.copy(
+                    if (response.queued && response.queuedMessage != null) {
+                        _uiState.update { st ->
+                            st.copy(
+                                isSending = false,
+                                pendingAttachments = emptyList(),
+                                queuedMessages = st.queuedMessages + response.queuedMessage,
+                            )
+                        }
+                        return@launch
+                    }
+
+                    val realSid = response.sessionId.ifBlank { sessionId }
+                    settingsStore.saveLastSessionId(realSid)
+                    val userMsg = response.userMessage
+                    val asstMsg = response.assistantMessage
+                    val run = response.run
+                    _uiState.update { st ->
+                        val appended = buildList {
+                            addAll(st.messages)
+                            if (userMsg != null) add(userMsg)
+                            if (asstMsg != null) add(asstMsg)
+                        }.distinctBy { it.id }
+                        st.copy(
                             isSending = false,
-                            messages = updatedMessages,
-                            activeRun = response.run,
+                            currentSessionId = realSid,
+                            currentSource = "mobile",
+                            isExternalRunning = false,
+                            pendingAttachments = emptyList(),
+                            messages = appended,
+                            activeRun = run,
                             liveStatusLabel = "已提交到后端，正在启动 agy...",
                             isReconnecting = false,
                         )
                     }
-                    refreshSessionsQuietly()
-                    attachToRunStream(
-                        sessionId = sessionId,
-                        runId = response.run.id,
-                        assistantMessageId = response.assistantMessage.id,
-                        initialAfterSeq = response.run.lastSeq,
-                        epoch = epoch,
-                    )
+                    refreshSidebarQuietly()
+                    if (run != null && asstMsg != null) {
+                        attachToRunStream(
+                            sessionId = realSid,
+                            runId = run.id,
+                            assistantMessageId = asstMsg.id,
+                            initialAfterSeq = run.lastSeq,
+                            epoch = epoch,
+                        )
+                    }
                 },
                 onFailure = { err ->
                     if (epoch != sessionEpoch) {
                         _uiState.update { it.copy(isSending = false) }
                         return@launch
                     }
-                    _uiState.update {
-                        it.copy(
-                            isSending = false,
-                            errorBanner = err.message ?: "发送失败",
-                        )
-                    }
-                    // If server returned 409 because a run is already active, resync automatically.
+                    _uiState.update { it.copy(isSending = false, errorBanner = err.message ?: "发送失败") }
                     syncSessionFromServer(sessionId, silent = true, epoch = epoch)
                 },
             )
+        }
+    }
+
+    fun removeQueuedMessage(queueId: String) {
+        val sid = _uiState.value.currentSessionId ?: return
+        val settings = _uiState.value.settings
+        viewModelScope.launch {
+            api.deleteQueuedMessage(settings.serverUrl, settings.authToken, sid, queueId).onSuccess {
+                _uiState.update { it.copy(queuedMessages = it.queuedMessages.filterNot { q -> q.id == queueId }) }
+            }
         }
     }
 
@@ -412,6 +919,105 @@ class ChatViewModel(
         }
     }
 
+    // --- Auxiliary Pane (Artifacts / Git Diff / Subagents) ---
+
+    fun openAuxiliarySheet() {
+        _uiState.update { it.copy(auxiliary = it.auxiliary.copy(visible = true, openedArtifact = null)) }
+        refreshAuxiliaryData()
+    }
+
+    fun dismissAuxiliarySheet() {
+        _uiState.update { it.copy(auxiliary = it.auxiliary.copy(visible = false, openedArtifact = null)) }
+    }
+
+    fun refreshAuxiliaryData() {
+        val state = _uiState.value
+        val settings = state.settings
+        if (!settings.isConfigured) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(auxiliary = it.auxiliary.copy(isLoading = true, error = null)) }
+            val wd = state.currentWorkdir.ifBlank { state.defaultWorkdir }
+            val convId = state.currentAgyConversationId
+
+            val gitDiff = api.getGitDiff(settings.serverUrl, settings.authToken, wd.ifBlank { null }).getOrNull()
+            val artifacts = if (!convId.isNullOrBlank()) {
+                api.listArtifacts(settings.serverUrl, settings.authToken, convId).getOrDefault(emptyList())
+            } else {
+                emptyList()
+            }
+            val subagents = if (!convId.isNullOrBlank()) {
+                api.listSubagents(settings.serverUrl, settings.authToken, convId).getOrDefault(emptyList())
+            } else {
+                emptyList()
+            }
+
+            _uiState.update {
+                it.copy(
+                    artifactsCount = artifacts.size,
+                    subagentsCount = subagents.size,
+                    auxiliary = it.auxiliary.copy(
+                        isLoading = false,
+                        artifacts = artifacts,
+                        gitDiff = gitDiff,
+                        subagents = subagents,
+                    ),
+                )
+            }
+        }
+    }
+
+    fun openArtifact(item: ArtifactItemDto) {
+        val convId = _uiState.value.currentAgyConversationId ?: return
+        val settings = _uiState.value.settings
+        viewModelScope.launch {
+            _uiState.update { it.copy(auxiliary = it.auxiliary.copy(isLoading = true)) }
+            val opened = if (item.kind == "image") {
+                api.getArtifactBytes(settings.serverUrl, settings.authToken, convId, item.relPath).fold(
+                    onSuccess = { bytes -> OpenedArtifact(item = item, imageBytes = bytes) },
+                    onFailure = { err -> OpenedArtifact(item = item, error = err.message ?: "无法加载图片") },
+                )
+            } else {
+                api.getArtifactText(settings.serverUrl, settings.authToken, convId, item.relPath).fold(
+                    onSuccess = { resp -> OpenedArtifact(item = item, textContent = resp.content) },
+                    onFailure = { err -> OpenedArtifact(item = item, error = err.message ?: "无法读取文件") },
+                )
+            }
+            _uiState.update {
+                it.copy(auxiliary = it.auxiliary.copy(isLoading = false, openedArtifact = opened))
+            }
+        }
+    }
+
+    fun closeOpenedArtifact() {
+        _uiState.update { it.copy(auxiliary = it.auxiliary.copy(openedArtifact = null)) }
+    }
+
+    // --- Usage & Environment Sheet ---
+
+    fun openUsageEnvSheet() {
+        _uiState.update { it.copy(usageEnv = it.usageEnv.copy(visible = true)) }
+        refreshUsageEnv(forceRefresh = false)
+    }
+
+    fun dismissUsageEnvSheet() {
+        _uiState.update { it.copy(usageEnv = it.usageEnv.copy(visible = false)) }
+    }
+
+    fun refreshUsageEnv(forceRefresh: Boolean = true) {
+        val settings = _uiState.value.settings
+        if (!settings.isConfigured) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(usageEnv = it.usageEnv.copy(isLoading = true, error = null)) }
+            val usage = api.getUsage(settings.serverUrl, settings.authToken, refresh = forceRefresh).getOrNull()
+            val env = api.getEnvironment(settings.serverUrl, settings.authToken).getOrNull()
+            _uiState.update {
+                it.copy(usageEnv = it.usageEnv.copy(isLoading = false, usage = usage, env = env))
+            }
+        }
+    }
+
+    // --- Core Session Sync + SSE Streaming + External Desktop Live Watch ---
+
     private suspend fun syncSessionFromServer(sessionId: String, silent: Boolean, epoch: Long) {
         val settings = _uiState.value.settings
         if (!settings.isConfigured) return
@@ -424,30 +1030,55 @@ class ChatViewModel(
                 if (epoch != sessionEpoch) return
                 settingsStore.saveLastSessionId(detail.session.id)
                 val activeRun = detail.activeRun?.takeIf { it.status == "running" }
+                val extRunning = detail.isExternalRunning && activeRun == null
+                val convId = detail.session.agyConversationId
+
                 _uiState.update { state ->
                     state.copy(
                         currentSessionId = detail.session.id,
                         currentSessionTitle = detail.session.title,
+                        currentAgyConversationId = convId,
+                        currentWorkdir = detail.session.workdir.ifBlank { state.defaultWorkdir },
+                        currentAddDirs = detail.session.addDirs,
+                        currentModel = detail.session.model,
+                        currentMode = detail.session.mode,
+                        currentEffort = detail.session.effort,
+                        currentSandbox = detail.session.sandbox,
+                        currentPinned = detail.session.pinned,
+                        currentSource = detail.session.source,
                         messages = detail.messages.distinctBy { it.id },
                         activeRun = activeRun,
+                        isExternalRunning = extRunning,
+                        queuedMessages = detail.queuedMessages,
+                        artifactsCount = detail.artifactsCount,
+                        subagentsCount = detail.subagentsCount,
                         isLoadingSession = false,
                         isReconnecting = false,
-                        liveStatusLabel = if (activeRun != null) "正在同步实时输出..." else null,
+                        liveStatusLabel = when {
+                            activeRun != null -> "正在同步实时输出..."
+                            extRunning -> "电脑端正在运行 · 实时同步中"
+                            else -> null
+                        },
                         errorBanner = null,
                     )
                 }
 
-                if (activeRun != null) {
-                    // Always re-attach from the authoritative DB last_seq snapshot so we never miss or duplicate tokens
-                    attachToRunStream(
+                when {
+                    activeRun != null -> attachToRunStream(
                         sessionId = detail.session.id,
                         runId = activeRun.id,
                         assistantMessageId = activeRun.assistantMessageId,
                         initialAfterSeq = activeRun.lastSeq,
                         epoch = epoch,
                     )
-                } else {
-                    cancelStreamJob()
+
+                    extRunning && !convId.isNullOrBlank() -> attachExternalWatcher(
+                        sessionId = detail.session.id,
+                        convId = convId,
+                        epoch = epoch,
+                    )
+
+                    else -> cancelStreamJob()
                 }
             },
             onFailure = { err ->
@@ -465,7 +1096,51 @@ class ChatViewModel(
     private fun cancelStreamJob() {
         streamJob?.cancel()
         streamJob = null
-        attachedRunId = null
+    }
+
+    private fun attachExternalWatcher(sessionId: String, convId: String, epoch: Long) {
+        cancelStreamJob()
+        streamJob = viewModelScope.launch {
+            val settings = _uiState.value.settings
+            try {
+                api.watchExternalConversation(settings.serverUrl, settings.authToken, convId).collect { event ->
+                    if (epoch != sessionEpoch) return@collect
+                    when (event) {
+                        is SseEvent.ExternalSnapshot -> {
+                            _uiState.update { st ->
+                                st.copy(
+                                    messages = event.messages.distinctBy { it.id },
+                                    isExternalRunning = event.isExternalRunning,
+                                    liveStatusLabel = if (event.isExternalRunning) "电脑端正在运行 · 实时同步中" else null,
+                                )
+                            }
+                        }
+
+                        is SseEvent.Done -> {
+                            _uiState.update { st ->
+                                st.copy(isExternalRunning = false, liveStatusLabel = null)
+                            }
+                            if (_uiState.value.settings.notifyOnComplete) {
+                                _completionEvents.tryEmit("电脑端任务已完成: ${_uiState.value.currentSessionTitle}")
+                            }
+                            refreshSidebarQuietly()
+                            syncSessionFromServer(sessionId, silent = true, epoch = epoch)
+                        }
+
+                        is SseEvent.TransportFailure -> {
+                            delay(2500)
+                            if (epoch == sessionEpoch) {
+                                syncSessionFromServer(sessionId, silent = true, epoch = epoch)
+                            }
+                        }
+
+                        else -> Unit
+                    }
+                }
+            } catch (_: CancellationException) {
+                // Expected when switching sessions
+            }
+        }
     }
 
     private fun attachToRunStream(
@@ -476,8 +1151,6 @@ class ChatViewModel(
         epoch: Long,
     ) {
         cancelStreamJob()
-        attachedRunId = runId
-
         streamJob = viewModelScope.launch {
             var currentAfterSeq = initialAfterSeq
             var retryAttempt = 0
@@ -488,6 +1161,7 @@ class ChatViewModel(
                     val settings = _uiState.value.settings
                     var shouldReconnect = false
                     var reachedTerminal = false
+                    var finishedCleanly = false
 
                     api.streamRun(
                         serverUrl = settings.serverUrl,
@@ -507,13 +1181,50 @@ class ChatViewModel(
                                         liveStatusLabel = "生成中...",
                                         messages = state.messages.map { msg ->
                                             if (msg.id == assistantMessageId) {
-                                                msg.copy(
-                                                    content = msg.content + event.text,
-                                                    status = "streaming",
-                                                )
-                                            } else {
-                                                msg
-                                            }
+                                                msg.copy(content = msg.content + event.text, status = "streaming")
+                                            } else msg
+                                        },
+                                        activeRun = state.activeRun?.copy(lastSeq = currentAfterSeq),
+                                    )
+                                }
+                            }
+
+                            is SseEvent.Thinking -> {
+                                if (event.seq <= currentAfterSeq && event.seq > 0) return@collect
+                                if (event.seq > currentAfterSeq) currentAfterSeq = event.seq
+                                retryAttempt = 0
+                                _uiState.update { state ->
+                                    state.copy(
+                                        isReconnecting = false,
+                                        liveStatusLabel = "思考中...",
+                                        messages = state.messages.map { msg ->
+                                            if (msg.id == assistantMessageId) {
+                                                msg.copy(thinking = msg.thinking + event.text, status = "streaming")
+                                            } else msg
+                                        },
+                                        activeRun = state.activeRun?.copy(lastSeq = currentAfterSeq),
+                                    )
+                                }
+                            }
+
+                            is SseEvent.Tool -> {
+                                if (event.seq <= currentAfterSeq && event.seq > 0) return@collect
+                                if (event.seq > currentAfterSeq) currentAfterSeq = event.seq
+                                retryAttempt = 0
+                                _uiState.update { state ->
+                                    state.copy(
+                                        isReconnecting = false,
+                                        liveStatusLabel = "工具: ${event.label}",
+                                        messages = state.messages.map { msg ->
+                                            if (msg.id == assistantMessageId) {
+                                                val item = ToolCallSummary(event.name, event.summary)
+                                                val nextTools = if (msg.toolCalls.lastOrNull() == item) {
+                                                    msg.toolCalls
+                                                } else {
+                                                    msg.toolCalls + item
+                                                }
+                                                msg.copy(toolCalls = nextTools, status = "streaming")
+                                            } else msg
                                         },
                                         activeRun = state.activeRun?.copy(lastSeq = currentAfterSeq),
                                     )
@@ -534,6 +1245,7 @@ class ChatViewModel(
 
                             is SseEvent.Done -> {
                                 reachedTerminal = true
+                                finishedCleanly = true
                                 _uiState.update { state ->
                                     state.copy(
                                         activeRun = null,
@@ -578,26 +1290,23 @@ class ChatViewModel(
                             is SseEvent.TransportFailure -> {
                                 shouldReconnect = true
                             }
+
+                            is SseEvent.ExternalSnapshot -> Unit
                         }
                     }
 
                     if (epoch != sessionEpoch) break
 
                     if (reachedTerminal) {
-                        // Final silent sync ensures title, timestamps, and final content match SQLite 100%
-                        refreshSessionsQuietly()
-                        api.getSessionDetail(settings.serverUrl, settings.authToken, sessionId)
-                            .onSuccess { detail ->
-                                if (epoch == sessionEpoch && _uiState.value.currentSessionId == sessionId) {
-                                    _uiState.update {
-                                        it.copy(
-                                            currentSessionTitle = detail.session.title,
-                                            messages = detail.messages.distinctBy { m -> m.id },
-                                            activeRun = detail.activeRun?.takeIf { r -> r.status == "running" },
-                                        )
-                                    }
-                                }
-                            }
+                        if (finishedCleanly && _uiState.value.settings.notifyOnComplete) {
+                            _completionEvents.tryEmit("回复已完成: ${_uiState.value.currentSessionTitle}")
+                        }
+                        refreshSidebarQuietly()
+                        // Brief pause lets backend pop and start any queued follow-up message
+                        delay(200)
+                        if (epoch == sessionEpoch) {
+                            syncSessionFromServer(sessionId, silent = true, epoch = epoch)
+                        }
                         break
                     }
 
@@ -606,13 +1315,12 @@ class ChatViewModel(
                             it.copy(
                                 isReconnecting = false,
                                 liveStatusLabel = null,
-                                errorBanner = "与后端的流式连接已断开，请点右上角刷新或重新打开会话同步最新结果。",
+                                errorBanner = "与后端的流式连接已断开，请点右上角刷新同步最新结果。",
                             )
                         }
                         break
                     }
 
-                    // Transient network interruption: wait, fetch authoritative snapshot, and resume from server's lastSeq
                     val waitMs = backoffMs[retryAttempt.coerceAtMost(backoffMs.lastIndex)]
                     retryAttempt++
                     _uiState.update {
@@ -627,41 +1335,46 @@ class ChatViewModel(
                     val snapResult = api.getSessionDetail(settings.serverUrl, settings.authToken, sessionId)
                     snapResult.onSuccess { detail ->
                         if (epoch != sessionEpoch || _uiState.value.currentSessionId != sessionId) return@launch
-                        val stillRunning = detail.activeRun?.takeIf { it.id == runId && it.status == "running" }
+                        val activeNow = detail.activeRun?.takeIf { it.status == "running" }
                         _uiState.update {
                             it.copy(
                                 currentSessionTitle = detail.session.title,
                                 messages = detail.messages.distinctBy { m -> m.id },
-                                activeRun = stillRunning,
+                                activeRun = activeNow,
+                                queuedMessages = detail.queuedMessages,
                             )
                         }
-                        if (stillRunning == null) {
-                            // Task completed on Linux while phone was offline!
+                        if (activeNow == null) {
                             _uiState.update {
-                                it.copy(
-                                    isReconnecting = false,
-                                    liveStatusLabel = null,
-                                    errorBanner = null,
-                                )
+                                it.copy(isReconnecting = false, liveStatusLabel = null, errorBanner = null)
                             }
-                            refreshSessionsQuietly()
+                            refreshSidebarQuietly()
                             return@launch
                         }
-                        currentAfterSeq = stillRunning.lastSeq
+                        if (activeNow.id != runId) {
+                            // A queued follow-up run started while disconnected; seamlessly attach to it!
+                            attachToRunStream(
+                                sessionId = sessionId,
+                                runId = activeNow.id,
+                                assistantMessageId = activeNow.assistantMessageId,
+                                initialAfterSeq = activeNow.lastSeq,
+                                epoch = epoch,
+                            )
+                            return@launch
+                        }
+                        currentAfterSeq = activeNow.lastSeq
                     }
                 }
             } catch (_: CancellationException) {
-                // Expected when switching sessions or cancelling stream
-            } finally {
-                if (attachedRunId == runId) {
-                    attachedRunId = null
-                }
+                // Expected when switching sessions
             }
         }
     }
 
     override fun onCleared() {
         syncJob?.cancel()
+        searchJob?.cancel()
+        mentionJob?.cancel()
         cancelStreamJob()
         super.onCleared()
     }

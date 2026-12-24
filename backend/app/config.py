@@ -14,6 +14,32 @@ def _parse_bool(value: str | None, default: bool = False) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _default_allowed_roots(agy_workdir: Path) -> tuple[Path, ...]:
+    raw = os.getenv("ALLOWED_ROOTS", "").strip()
+    candidates: list[Path] = []
+    if raw:
+        for item in raw.split(":"):
+            cleaned = item.strip()
+            if cleaned:
+                candidates.append(Path(cleaned).expanduser().resolve())
+    else:
+        home = Path.home().resolve()
+        candidates.append(home)
+        if agy_workdir not in candidates:
+            candidates.append(agy_workdir)
+        user_data = Path("/data") / home.name
+        if user_data.exists() and user_data.is_dir():
+            candidates.append(user_data.resolve())
+        elif Path("/data").exists() and os.access("/data", os.R_OK):
+            candidates.append(Path("/data").resolve())
+
+    deduped: list[Path] = []
+    for p in candidates:
+        if p not in deduped:
+            deduped.append(p)
+    return tuple(deduped)
+
+
 @dataclass(frozen=True)
 class Settings:
     host: str
@@ -30,6 +56,20 @@ class Settings:
     agy_print_timeout: str
     agy_headless_file_auth: bool
     sse_heartbeat_seconds: float
+    agy_data_dir: Path = Path.home() / ".gemini" / "antigravity-cli"
+    allowed_roots: tuple[Path, ...] = ()
+    upload_dir: Path = Path("./data/uploads")
+
+    def resolved_allowed_roots(self) -> tuple[Path, ...]:
+        if self.allowed_roots:
+            return self.allowed_roots
+        return (self.agy_workdir.resolve(),)
+
+    def subprocess_env(self) -> dict[str, str]:
+        env = os.environ.copy()
+        if self.agy_headless_file_auth and not env.get("SSH_CONNECTION"):
+            env["SSH_CONNECTION"] = "127.0.0.1 0 127.0.0.1 22"
+        return env
 
     @classmethod
     def from_env(cls, env_file: str | Path | None = None) -> "Settings":
@@ -56,6 +96,16 @@ class Settings:
         raw_db_path = os.getenv("DB_PATH", "./data/agy_mobile.db").strip() or "./data/agy_mobile.db"
         db_path = Path(raw_db_path).expanduser().resolve()
 
+        raw_data_dir = os.getenv("AGY_DATA_DIR", "~/.gemini/antigravity-cli").strip() or "~/.gemini/antigravity-cli"
+        agy_data_dir = Path(raw_data_dir).expanduser().resolve()
+
+        raw_upload_dir = os.getenv("UPLOAD_DIR", "").strip()
+        upload_dir = (
+            Path(raw_upload_dir).expanduser().resolve()
+            if raw_upload_dir
+            else (db_path.parent / "uploads").resolve()
+        )
+
         return cls(
             host=os.getenv("HOST", "127.0.0.1").strip() or "127.0.0.1",
             port=int(os.getenv("PORT", "8787")),
@@ -71,4 +121,7 @@ class Settings:
             agy_print_timeout=os.getenv("AGY_PRINT_TIMEOUT", "0s").strip(),
             agy_headless_file_auth=_parse_bool(os.getenv("AGY_HEADLESS_FILE_AUTH"), default=True),
             sse_heartbeat_seconds=float(os.getenv("SSE_HEARTBEAT_SECONDS", "15")),
+            agy_data_dir=agy_data_dir,
+            allowed_roots=_default_allowed_roots(agy_workdir),
+            upload_dir=upload_dir,
         )
