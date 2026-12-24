@@ -16,6 +16,7 @@ class RunOverrides:
     mode: str = ""
     sandbox: bool | None = None
     add_dirs: list[str] = field(default_factory=list)
+    project_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -26,13 +27,16 @@ class ParsedAgyEvent:
     thinking: str | None = None
     tool_name: str | None = None
     tool_summary: str | None = None
+    tool_output: str | None = None
     status_label: str | None = None
+    step_index: int | None = None
     step_type: str | None = None
     step_state: str | None = None
     result_status: str | None = None
     final_response: str | None = None
     error_message: str | None = None
     usage: dict[str, Any] | None = None
+    duration_seconds: float | None = None
 
 
 def build_agy_command(
@@ -51,6 +55,8 @@ def build_agy_command(
     ]
     if agy_conversation_id:
         cmd.extend(["--resume", agy_conversation_id])
+    elif ov.project_id:
+        cmd.extend(["--project", ov.project_id])
 
     effective_mode = ov.mode or settings.agy_mode
     if effective_mode:
@@ -87,6 +93,39 @@ def _format_step_label(step_type: str, state: str | None) -> str:
     return pretty
 
 
+def _extract_tool_summary_and_output(su: dict[str, Any]) -> tuple[str, str]:
+    summary = str(su.get("summary") or su.get("command") or su.get("path") or "").strip()
+    output = ""
+    tool_info = su.get("tool_info")
+    if isinstance(tool_info, dict):
+        params = tool_info.get("parameters") or tool_info.get("args")
+        if not summary and isinstance(params, dict):
+            for key in ("CommandLine", "Path", "TargetFile", "Query", "query", "toolSummary", "Description", "Url", "Prompt"):
+                val = params.get(key)
+                if val is not None:
+                    s = str(val).strip().strip('"')
+                    if s:
+                        summary = s
+                        break
+            if not summary and params:
+                first_k = next(iter(params.keys()))
+                summary = f"{first_k}={str(params[first_k]).strip()}"
+        raw_out = None
+        for out_key in ("output", "result", "response"):
+            if out_key in tool_info and tool_info[out_key] is not None:
+                raw_out = tool_info[out_key]
+                break
+        if raw_out is not None:
+            if isinstance(raw_out, (dict, list)):
+                output = json.dumps(raw_out, ensure_ascii=False)
+            elif isinstance(raw_out, bool):
+                output = "true" if raw_out else "false"
+            else:
+                output = str(raw_out)
+            output = output.strip()[:1200]
+    return summary[:160], output
+
+
 def parse_stream_json_line(raw_line: str) -> ParsedAgyEvent | None:
     """Parse one NDJSON stdout line from `agy -p --output-format stream-json`."""
     line = raw_line.strip()
@@ -114,10 +153,16 @@ def parse_stream_json_line(raw_line: str) -> ParsedAgyEvent | None:
         if not isinstance(su, dict):
             return None
         conv_id = su.get("conversation_id") or obj.get("conversation_id")
+        raw_step_idx = su.get("step_index")
+        step_index = int(raw_step_idx) if isinstance(raw_step_idx, int) and not isinstance(raw_step_idx, bool) else None
         step_type = str(su.get("step_type") or "")
         step_state = str(su.get("state") or "")
         text_delta = su.get("text_delta")
         thinking_delta = su.get("thinking_delta") or su.get("thinking")
+        duration_raw = su.get("duration_seconds")
+        duration_s = float(duration_raw) if isinstance(duration_raw, (int, float)) else None
+        usage_raw = su.get("usage")
+        usage_dict = usage_raw if isinstance(usage_raw, dict) else None
 
         if isinstance(text_delta, str) and text_delta != "":
             return ParsedAgyEvent(
@@ -126,6 +171,8 @@ def parse_stream_json_line(raw_line: str) -> ParsedAgyEvent | None:
                 text=text_delta,
                 step_type=step_type or None,
                 step_state=step_state or None,
+                usage=usage_dict,
+                duration_seconds=duration_s,
             )
 
         if isinstance(thinking_delta, str) and thinking_delta.strip():
@@ -137,18 +184,45 @@ def parse_stream_json_line(raw_line: str) -> ParsedAgyEvent | None:
                 step_state=step_state or None,
             )
 
+        if step_type == "agent_response" and step_state.upper() == "DONE" and usage_dict:
+            think_toks = usage_dict.get("thinking_tokens")
+            if isinstance(think_toks, (int, float)) and think_toks > 0:
+                dur_part = f" · {duration_s:.1f}s" if duration_s is not None else ""
+                return ParsedAgyEvent(
+                    kind="status",
+                    conversation_id=str(conv_id) if conv_id else None,
+                    status_label=f"思考完成 ({int(think_toks)} tokens{dur_part})",
+                    step_type=step_type,
+                    step_state=step_state,
+                    usage=usage_dict,
+                    duration_seconds=duration_s,
+                )
+
         if step_type and step_type not in {"user_input", "system_message", "agent_response"}:
-            tool_name = str(su.get("tool_name") or step_type)
-            summary = str(su.get("summary") or su.get("command") or su.get("path") or "").strip()[:140]
+            tool_info = su.get("tool_info")
+            tool_name = str(
+                su.get("tool_name")
+                or (tool_info.get("name") if isinstance(tool_info, dict) else None)
+                or step_type
+            )
+            summary, output = _extract_tool_summary_and_output(su)
             if step_state.upper() in {"ACTIVE", "DONE", ""}:
+                label = (
+                    f"{tool_name} ({duration_s:.1f}s)"
+                    if step_state.upper() == "DONE" and duration_s is not None
+                    else _format_step_label(tool_name, step_state)
+                )
                 return ParsedAgyEvent(
                     kind="tool",
                     conversation_id=str(conv_id) if conv_id else None,
                     tool_name=tool_name,
                     tool_summary=summary or _format_step_label(step_type, step_state),
-                    status_label=_format_step_label(tool_name, step_state),
+                    tool_output=output if output != "" else None,
+                    status_label=label,
+                    step_index=step_index,
                     step_type=step_type,
                     step_state=step_state or None,
+                    duration_seconds=duration_s,
                 )
             return ParsedAgyEvent(
                 kind="status",

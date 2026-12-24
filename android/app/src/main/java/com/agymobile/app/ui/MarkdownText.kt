@@ -55,24 +55,71 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 
+/**
+ * Splits streaming markdown into a finalized prefix (blocks before the last blank line outside
+ * an open fenced code/math block) and an active tail so Compose only re-parses the growing tail.
+ */
+private fun splitStableStreamingPrefix(markdown: String): Pair<String, String> {
+    if (markdown.length < 180) return "" to markdown
+    val norm = markdown.replace("\r\n", "\n")
+    var inFence = false
+    var inMath = false
+    var lastSafeSplit = -1
+    var pos = 0
+    while (pos < norm.length) {
+        val nextNl = norm.indexOf('\n', pos).let { if (it == -1) norm.length else it }
+        val trimmed = norm.substring(pos, nextNl).trim()
+        if (inMath) {
+            if (trimmed.endsWith("$$")) {
+                inMath = false
+            }
+        } else if (trimmed.startsWith("```")) {
+            inFence = !inFence
+        } else if (!inFence && trimmed.startsWith("$$")) {
+            if (!(trimmed.length > 4 && trimmed.endsWith("$$"))) {
+                inMath = true
+            }
+        } else if (!inFence && trimmed.isEmpty()) {
+            // Safe paragraph boundary right after this blank line
+            val candidate = if (nextNl < norm.length) nextNl + 1 else nextNl
+            if (candidate < norm.length) {
+                lastSafeSplit = candidate
+            }
+        }
+        pos = nextNl + 1
+    }
+    if (lastSafeSplit <= 0) return "" to markdown
+    return norm.substring(0, lastSafeSplit) to norm.substring(lastSafeSplit)
+}
+
 @Composable
 fun MarkdownText(
     markdown: String,
     modifier: Modifier = Modifier,
     isStreaming: Boolean = false,
 ) {
-    val blocks = remember(markdown) { MarkdownParser.parse(markdown) }
     val inlineCodeBg = MaterialTheme.colorScheme.surfaceVariant
     val linkColor = MaterialTheme.colorScheme.primary
 
-    SelectionContainer(modifier = modifier) {
+    val blocks = if (isStreaming) {
+        val (stablePrefix, activeTail) = remember(markdown) { splitStableStreamingPrefix(markdown) }
+        val stableBlocks = remember(stablePrefix) { MarkdownParser.parse(stablePrefix) }
+        val tailBlocks = remember(activeTail) { MarkdownParser.parse(activeTail) }
+        remember(stableBlocks, tailBlocks) { stableBlocks + tailBlocks }
+    } else {
+        remember(markdown) { MarkdownParser.parse(markdown) }
+    }
+
+    val content: @Composable () -> Unit = {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             blocks.forEachIndexed { index, block ->
                 val isLast = index == blocks.lastIndex
+                val cursor = if (isStreaming && isLast) " ▍" else ""
                 when (block) {
                     is MarkdownBlock.CodeBlock -> CodeBlockCard(
                         language = block.language,
                         code = block.code,
+                        showStreamingCursor = isStreaming && isLast && !block.isClosed,
                     )
 
                     is MarkdownBlock.MathBlock -> MathBlockCard(expression = block.expression)
@@ -98,7 +145,7 @@ fun MarkdownText(
                             else -> MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
                         }
                         Text(
-                            text = buildInlineAnnotatedString(block.text, inlineCodeBg, linkColor),
+                            text = buildInlineAnnotatedString(block.text + cursor, inlineCodeBg, linkColor),
                             style = style,
                             color = MaterialTheme.colorScheme.onSurface,
                             modifier = Modifier.padding(top = if (index > 0) 4.dp else 0.dp),
@@ -114,7 +161,7 @@ fun MarkdownText(
                                 modifier = Modifier.padding(start = 4.dp, end = 10.dp),
                             )
                             Text(
-                                text = buildInlineAnnotatedString(block.text, inlineCodeBg, linkColor),
+                                text = buildInlineAnnotatedString(block.text + cursor, inlineCodeBg, linkColor),
                                 style = MaterialTheme.typography.bodyLarge,
                                 color = MaterialTheme.colorScheme.onSurface,
                             )
@@ -130,7 +177,7 @@ fun MarkdownText(
                                 modifier = Modifier.padding(start = 2.dp, end = 8.dp),
                             )
                             Text(
-                                text = buildInlineAnnotatedString(block.text, inlineCodeBg, linkColor),
+                                text = buildInlineAnnotatedString(block.text + cursor, inlineCodeBg, linkColor),
                                 style = MaterialTheme.typography.bodyLarge,
                                 color = MaterialTheme.colorScheme.onSurface,
                             )
@@ -154,7 +201,7 @@ fun MarkdownText(
                             )
                             Spacer(modifier = Modifier.width(10.dp))
                             Text(
-                                text = buildInlineAnnotatedString(block.text, inlineCodeBg, linkColor),
+                                text = buildInlineAnnotatedString(block.text + cursor, inlineCodeBg, linkColor),
                                 style = MaterialTheme.typography.bodyMedium.copy(fontStyle = FontStyle.Italic),
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -162,9 +209,8 @@ fun MarkdownText(
                     }
 
                     is MarkdownBlock.Paragraph -> {
-                        val display = if (isStreaming && isLast) "${block.text} ▍" else block.text
                         Text(
-                            text = buildInlineAnnotatedString(display, inlineCodeBg, linkColor),
+                            text = buildInlineAnnotatedString(block.text + cursor, inlineCodeBg, linkColor),
                             style = MaterialTheme.typography.bodyLarge,
                             color = MaterialTheme.colorScheme.onSurface,
                         )
@@ -172,6 +218,13 @@ fun MarkdownText(
                 }
             }
         }
+    }
+
+    // Skip expensive SelectionContainer registrar rebuilds during active streaming; restore immediately on finish
+    if (isStreaming) {
+        Box(modifier = modifier) { content() }
+    } else {
+        SelectionContainer(modifier = modifier) { content() }
     }
 }
 
@@ -292,11 +345,13 @@ private fun MarkdownTableCard(
 private fun CodeBlockCard(
     language: String,
     code: String,
+    showStreamingCursor: Boolean = false,
 ) {
     val clipboard = LocalClipboardManager.current
     val haptic = LocalHapticFeedback.current
     var copied by remember { mutableStateOf(false) }
-    val highlighted = remember(code, language) { CodeHighlighter.highlight(code, language) }
+    val displayCode = if (showStreamingCursor) "${code}▍" else code
+    val highlighted = remember(displayCode, language) { CodeHighlighter.highlight(displayCode, language) }
     val lineCount = remember(code) { if (code.isEmpty()) 0 else code.count { it == '\n' } + 1 }
 
     LaunchedEffect(copied) {

@@ -10,6 +10,8 @@ data class PingResponse(
     @SerialName("agy_mode") val agyMode: String = "default",
     @SerialName("agy_model") val agyModel: String = "default",
     @SerialName("default_workdir") val defaultWorkdir: String = "",
+    @SerialName("remote_control_active") val remoteControlActive: Boolean = false,
+    @SerialName("remote_control_instance") val remoteControlInstance: String = "",
 )
 
 @Serializable
@@ -157,6 +159,8 @@ data class EnvironmentResponse(
     @SerialName("default_workdir") val defaultWorkdir: String = "",
     @SerialName("default_mode") val defaultMode: String = "",
     @SerialName("default_model") val defaultModel: String = "",
+    @SerialName("remote_control_active") val remoteControlActive: Boolean = false,
+    @SerialName("remote_control_instance") val remoteControlInstance: String = "",
 )
 
 @Serializable
@@ -164,6 +168,7 @@ data class ToolCallSummary(
     val name: String,
     val summary: String = "",
     val output: String = "",
+    @SerialName("step_index") val stepIndex: Int? = null,
 )
 
 @Serializable
@@ -369,6 +374,9 @@ internal data class SseToolPayload(
     val seq: Int = 0,
     val name: String = "",
     val summary: String = "",
+    val output: String = "",
+    val state: String = "",
+    @SerialName("step_index") val stepIndex: Int? = null,
     val label: String = "",
 )
 
@@ -395,7 +403,15 @@ internal data class SseExternalSnapshotPayload(
 sealed interface SseEvent {
     data class Delta(val seq: Int, val text: String) : SseEvent
     data class Thinking(val seq: Int, val text: String) : SseEvent
-    data class Tool(val seq: Int, val name: String, val summary: String, val label: String) : SseEvent
+    data class Tool(
+        val seq: Int,
+        val name: String,
+        val summary: String,
+        val label: String,
+        val output: String = "",
+        val state: String = "",
+        val stepIndex: Int? = null,
+    ) : SseEvent
     data class Status(val seq: Int, val label: String) : SseEvent
     data class Done(val seq: Int) : SseEvent
     data class Error(val seq: Int, val message: String) : SseEvent

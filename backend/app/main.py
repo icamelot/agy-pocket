@@ -21,8 +21,8 @@ logger = logging.getLogger("agy_mobile")
 def create_app(settings: Settings | None = None) -> FastAPI:
     resolved_settings = settings or Settings.from_env()
     db = Database(resolved_settings.db_path)
-    run_manager = RunManager(resolved_settings, db)
     agy_store = AgyLocalStore(resolved_settings)
+    run_manager = RunManager(resolved_settings, db, agy_store)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -31,7 +31,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if orphaned:
             logger.warning("Recovered %d orphaned running task(s) from previous crash/restart", orphaned)
         logger.info(
-            "AGY Pocket Backend v0.2 ready (host=%s port=%d agy_bin=%s mode=%s workdir=%s)",
+            "AGY Pocket Backend v0.4 ready (host=%s port=%d agy_bin=%s mode=%s workdir=%s)",
             resolved_settings.host,
             resolved_settings.port,
             resolved_settings.agy_bin,
@@ -44,7 +44,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await run_manager.shutdown()
             await db.close()
 
-    app = FastAPI(title="AGY Pocket Backend", version="0.2.0", lifespan=lifespan)
+    app = FastAPI(title="AGY Pocket Backend", version="0.4.0", lifespan=lifespan)
     app.state.settings = resolved_settings
     app.state.db = db
     app.state.run_manager = run_manager

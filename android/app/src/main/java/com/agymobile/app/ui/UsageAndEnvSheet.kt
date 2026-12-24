@@ -160,9 +160,14 @@ fun UsageAndEnvSheet(
                         if (env == null) {
                             Text("暂未加载到环境信息", color = MaterialTheme.colorScheme.onSurfaceVariant)
                         } else {
+                            val rcLabel = if (env.remoteControlActive) {
+                                "已连接 (${env.remoteControlInstance.ifBlank { "antigravity.google" }})"
+                            } else {
+                                "未启动（可在服务器运行 agy remote-control start）"
+                            }
                             EnvCard(
-                                title = "默认配置",
-                                body = "默认目录: ${env.defaultWorkdir}\n默认模式: ${env.defaultMode}\n默认模型: ${env.defaultModel}\n允许根目录: ${env.allowedRoots.joinToString(", ")}",
+                                title = "网页端同步 & 默认配置",
+                                body = "Remote Control 同步: $rcLabel\n默认目录: ${env.defaultWorkdir}\n默认模式: ${env.defaultMode}\n默认模型: ${env.defaultModel}\n允许根目录: ${env.allowedRoots.joinToString(", ")}",
                             )
                             EnvCard(title = "MCP Servers", body = env.mcpText.ifBlank { "无" })
                             EnvCard(title = "Plugins", body = env.pluginsText.ifBlank { "无" })

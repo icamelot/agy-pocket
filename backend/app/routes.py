@@ -190,17 +190,23 @@ async def _ensure_imported_session(
 
 @router.get("/healthz")
 async def healthz() -> dict[str, Any]:
-    return {"ok": True, "service": "agy-mobile-backend", "version": "0.3.0"}
+    return {"ok": True, "service": "agy-mobile-backend", "version": "0.4.0"}
 
 
 @router.get("/api/ping", dependencies=[Depends(require_auth)])
-async def ping(settings: Settings = Depends(get_settings)) -> dict[str, Any]:
+async def ping(
+    settings: Settings = Depends(get_settings),
+    store: AgyLocalStore = Depends(get_agy_store),
+) -> dict[str, Any]:
+    rc_status = await store.get_remote_control_status()
     return {
         "ok": True,
-        "version": "0.3.0",
+        "version": "0.4.0",
         "agy_mode": settings.agy_mode or "default",
         "agy_model": settings.agy_model or "default",
         "default_workdir": str(settings.agy_workdir),
+        "remote_control_active": bool(rc_status.get("active")),
+        "remote_control_instance": rc_status.get("instance_name") or "",
     }
 
 
@@ -673,13 +679,20 @@ async def get_session_detail(
             elif has_newer_transcript:
                 meta_title = meta.get("title") if meta else None
                 meta_updated = meta.get("updated_at") if meta else live_last_ts
+                applied_title = (
+                    meta_title
+                    if meta_title and session.get("title") in {"New Chat", "(未命名会话)", ""}
+                    else None
+                )
                 synced = await db.sync_transcript_messages(
                     session["id"],
                     live_msgs,
-                    new_title=meta_title if session.get("title") in {"New Chat", "(未命名会话)", ""} else None,
+                    new_title=applied_title,
                     new_updated_at=meta_updated or None,
                 )
                 detail["messages"] = synced
+                if applied_title:
+                    session["title"] = applied_title
                 if meta_updated:
                     session["updated_at"] = meta_updated
         artifacts_count = len(await asyncio.to_thread(store.list_artifacts, conv_id))
@@ -783,6 +796,15 @@ async def send_message(
             )
 
         sc = turn["session_config"]
+        effective_workdir = override_workdir or sc["workdir"] or str(settings.agy_workdir)
+        try:
+            resolved_project_id = await asyncio.to_thread(
+                store.resolve_project_id,
+                workdir=effective_workdir,
+                conv_id=turn["agy_conversation_id"],
+            )
+        except Exception:
+            resolved_project_id = ""
         overrides = RunOverrides(
             workdir=override_workdir or sc["workdir"],
             model=(body.model or "").strip() or sc["model"],
@@ -790,6 +812,7 @@ async def send_message(
             mode=(body.mode or "").strip() or sc["mode"],
             sandbox=body.sandbox if body.sandbox is not None else sc["sandbox"],
             add_dirs=override_add_dirs if override_add_dirs is not None else sc["add_dirs"],
+            project_id=resolved_project_id,
         )
         prompt_for_agy = format_prompt_with_attachments(prompt, attachments_dicts)
         run_manager.start_run(

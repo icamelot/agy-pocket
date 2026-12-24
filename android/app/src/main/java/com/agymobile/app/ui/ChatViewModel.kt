@@ -162,10 +162,16 @@ class ChatViewModel(
             val elapsed = System.currentTimeMillis() - startMs
             result.fold(
                 onSuccess = { ping ->
+                    val syncSuffix = if (ping.remoteControlActive) {
+                        val inst = ping.remoteControlInstance.ifBlank { "已连接" }
+                        " · 网页端同步: $inst"
+                    } else {
+                        ""
+                    }
                     _uiState.update {
                         it.copy(
                             testConnectionState = ConnectionTestState.Success(
-                                "连接成功 (${elapsed}ms) · v${ping.version.ifBlank { "0.2" }} · 模式: ${ping.agyMode}"
+                                "连接成功 (${elapsed}ms) · v${ping.version.ifBlank { "0.4" }} · 模式: ${ping.agyMode}$syncSuffix"
                             )
                         )
                     }
@@ -1206,6 +1212,80 @@ class ChatViewModel(
             var retryAttempt = 0
             val backoffMs = longArrayOf(1200L, 2500L, 4000L, 5000L)
 
+            // Smooth adaptive stream pacer: decouples bursty SSE arrivals from 40fps UI rendering
+            val deltaLock = Any()
+            val pendingDelta = StringBuilder()
+            var lastEventWasDelta = false
+
+            fun enqueueDelta(chunk: String) {
+                if (chunk.isEmpty()) return
+                synchronized(deltaLock) {
+                    pendingDelta.append(chunk)
+                    lastEventWasDelta = true
+                }
+            }
+
+            fun drainDeltaSlice(flushAll: Boolean = false): String {
+                synchronized(deltaLock) {
+                    val len = pendingDelta.length
+                    if (len == 0) return ""
+                    val take = if (flushAll) {
+                        len
+                    } else {
+                        val raw = when {
+                            len <= 16 -> minOf(len, 4)
+                            len <= 80 -> maxOf(6, len / 4)
+                            len <= 280 -> maxOf(18, len / 3)
+                            else -> maxOf(64, len / 2)
+                        }
+                        // Never split a UTF-16 surrogate pair (emojis / CJK ext)
+                        if (raw < len && Character.isHighSurrogate(pendingDelta[raw - 1])) {
+                            raw + 1
+                        } else {
+                            raw
+                        }
+                    }
+                    val slice = pendingDelta.substring(0, take)
+                    pendingDelta.delete(0, take)
+                    return slice
+                }
+            }
+
+            fun clearPendingDelta() {
+                synchronized(deltaLock) { pendingDelta.clear() }
+            }
+
+            fun appendToAssistant(slice: String, seqSnapshot: Int) {
+                if (slice.isEmpty()) return
+                val allowGeneratingLabel = synchronized(deltaLock) { lastEventWasDelta }
+                _uiState.update { state ->
+                    val nextLabel = if (!state.isReconnecting && allowGeneratingLabel) {
+                        "生成中..."
+                    } else {
+                        state.liveStatusLabel
+                    }
+                    state.copy(
+                        liveStatusLabel = nextLabel,
+                        messages = state.messages.map { msg ->
+                            if (msg.id == assistantMessageId) {
+                                msg.copy(content = msg.content + slice, status = "streaming")
+                            } else msg
+                        },
+                        activeRun = state.activeRun?.copy(lastSeq = seqSnapshot),
+                    )
+                }
+            }
+
+            val pacerJob = launch {
+                while (epoch == sessionEpoch) {
+                    val slice = drainDeltaSlice(flushAll = false)
+                    if (slice.isNotEmpty()) {
+                        appendToAssistant(slice, currentAfterSeq)
+                    }
+                    delay(24L)
+                }
+            }
+
             try {
                 while (epoch == sessionEpoch) {
                     val settings = _uiState.value.settings
@@ -1225,24 +1305,14 @@ class ChatViewModel(
                                 if (event.seq <= currentAfterSeq && event.seq > 0) return@collect
                                 if (event.seq > currentAfterSeq) currentAfterSeq = event.seq
                                 retryAttempt = 0
-                                _uiState.update { state ->
-                                    state.copy(
-                                        isReconnecting = false,
-                                        liveStatusLabel = "生成中...",
-                                        messages = state.messages.map { msg ->
-                                            if (msg.id == assistantMessageId) {
-                                                msg.copy(content = msg.content + event.text, status = "streaming")
-                                            } else msg
-                                        },
-                                        activeRun = state.activeRun?.copy(lastSeq = currentAfterSeq),
-                                    )
-                                }
+                                enqueueDelta(event.text)
                             }
 
                             is SseEvent.Thinking -> {
                                 if (event.seq <= currentAfterSeq && event.seq > 0) return@collect
                                 if (event.seq > currentAfterSeq) currentAfterSeq = event.seq
                                 retryAttempt = 0
+                                synchronized(deltaLock) { lastEventWasDelta = false }
                                 _uiState.update { state ->
                                     state.copy(
                                         isReconnecting = false,
@@ -1261,15 +1331,37 @@ class ChatViewModel(
                                 if (event.seq <= currentAfterSeq && event.seq > 0) return@collect
                                 if (event.seq > currentAfterSeq) currentAfterSeq = event.seq
                                 retryAttempt = 0
+                                synchronized(deltaLock) { lastEventWasDelta = false }
                                 _uiState.update { state ->
                                     state.copy(
                                         isReconnecting = false,
-                                        liveStatusLabel = "工具: ${event.label}",
+                                        liveStatusLabel = event.label.ifBlank { "调用 ${event.name}" },
                                         messages = state.messages.map { msg ->
                                             if (msg.id == assistantMessageId) {
-                                                val item = ToolCallSummary(event.name, event.summary)
-                                                val nextTools = if (msg.toolCalls.lastOrNull() == item) {
-                                                    msg.toolCalls
+                                                val item = ToolCallSummary(
+                                                    name = event.name,
+                                                    summary = event.summary,
+                                                    output = event.output,
+                                                    stepIndex = event.stepIndex,
+                                                )
+                                                val matchIdx = if (item.stepIndex != null) {
+                                                    msg.toolCalls.indexOfLast { it.stepIndex == item.stepIndex }
+                                                } else {
+                                                    val lastIdx = msg.toolCalls.lastIndex
+                                                    if (
+                                                        lastIdx >= 0 &&
+                                                        msg.toolCalls[lastIdx].stepIndex == null &&
+                                                        msg.toolCalls[lastIdx].name == item.name &&
+                                                        msg.toolCalls[lastIdx].summary == item.summary
+                                                    ) lastIdx else -1
+                                                }
+                                                val nextTools = if (matchIdx >= 0) {
+                                                    val existing = msg.toolCalls[matchIdx]
+                                                    val merged = existing.copy(
+                                                        summary = item.summary.ifBlank { existing.summary },
+                                                        output = item.output.ifBlank { existing.output },
+                                                    )
+                                                    msg.toolCalls.toMutableList().apply { this[matchIdx] = merged }
                                                 } else {
                                                     msg.toolCalls + item
                                                 }
@@ -1284,6 +1376,7 @@ class ChatViewModel(
                             is SseEvent.Status -> {
                                 if (event.seq > currentAfterSeq) currentAfterSeq = event.seq
                                 retryAttempt = 0
+                                synchronized(deltaLock) { lastEventWasDelta = false }
                                 _uiState.update {
                                     it.copy(
                                         isReconnecting = false,
@@ -1296,13 +1389,16 @@ class ChatViewModel(
                             is SseEvent.Done -> {
                                 reachedTerminal = true
                                 finishedCleanly = true
+                                val remaining = drainDeltaSlice(flushAll = true)
                                 _uiState.update { state ->
                                     state.copy(
                                         activeRun = null,
                                         isReconnecting = false,
                                         liveStatusLabel = null,
                                         messages = state.messages.map { msg ->
-                                            if (msg.id == assistantMessageId) msg.copy(status = "done") else msg
+                                            if (msg.id == assistantMessageId) {
+                                                msg.copy(content = msg.content + remaining, status = "done")
+                                            } else msg
                                         },
                                     )
                                 }
@@ -1310,13 +1406,16 @@ class ChatViewModel(
 
                             is SseEvent.Cancelled -> {
                                 reachedTerminal = true
+                                val remaining = drainDeltaSlice(flushAll = true)
                                 _uiState.update { state ->
                                     state.copy(
                                         activeRun = null,
                                         isReconnecting = false,
                                         liveStatusLabel = null,
                                         messages = state.messages.map { msg ->
-                                            if (msg.id == assistantMessageId) msg.copy(status = "cancelled") else msg
+                                            if (msg.id == assistantMessageId) {
+                                                msg.copy(content = msg.content + remaining, status = "cancelled")
+                                            } else msg
                                         },
                                     )
                                 }
@@ -1324,6 +1423,7 @@ class ChatViewModel(
 
                             is SseEvent.Error -> {
                                 reachedTerminal = true
+                                val remaining = drainDeltaSlice(flushAll = true)
                                 _uiState.update { state ->
                                     state.copy(
                                         activeRun = null,
@@ -1331,7 +1431,9 @@ class ChatViewModel(
                                         liveStatusLabel = null,
                                         errorBanner = event.message,
                                         messages = state.messages.map { msg ->
-                                            if (msg.id == assistantMessageId) msg.copy(status = "error") else msg
+                                            if (msg.id == assistantMessageId) {
+                                                msg.copy(content = msg.content + remaining, status = "error")
+                                            } else msg
                                         },
                                     )
                                 }
@@ -1348,6 +1450,7 @@ class ChatViewModel(
                     if (epoch != sessionEpoch) break
 
                     if (reachedTerminal) {
+                        pacerJob.cancel()
                         if (finishedCleanly && _uiState.value.settings.notifyOnComplete) {
                             _completionEvents.tryEmit("回复已完成: ${_uiState.value.currentSessionTitle}")
                         }
@@ -1361,6 +1464,8 @@ class ChatViewModel(
                     }
 
                     if (!shouldReconnect || retryAttempt >= 12) {
+                        val remaining = drainDeltaSlice(flushAll = true)
+                        if (remaining.isNotEmpty()) appendToAssistant(remaining, currentAfterSeq)
                         _uiState.update {
                             it.copy(
                                 isReconnecting = false,
@@ -1385,6 +1490,8 @@ class ChatViewModel(
                     val snapResult = api.getSessionDetail(settings.serverUrl, settings.authToken, sessionId)
                     snapResult.onSuccess { detail ->
                         if (epoch != sessionEpoch || _uiState.value.currentSessionId != sessionId) return@launch
+                        // Server snapshot is authoritative up to activeNow.lastSeq, so clear stale local buffer
+                        clearPendingDelta()
                         val activeNow = detail.activeRun?.takeIf { it.status == "running" }
                         _uiState.update {
                             it.copy(
@@ -1417,6 +1524,8 @@ class ChatViewModel(
                 }
             } catch (_: CancellationException) {
                 // Expected when switching sessions
+            } finally {
+                pacerJob.cancel()
             }
         }
     }

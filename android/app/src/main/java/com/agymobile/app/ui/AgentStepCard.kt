@@ -86,11 +86,13 @@ fun AgentStepCard(
     thinking: String,
     toolCalls: List<ToolCallSummary>,
     isStreaming: Boolean,
+    isWaitingForText: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     if (thinking.isBlank() && toolCalls.isEmpty()) return
 
-    var expanded by remember(messageId) { mutableStateOf(false) }
+    var userToggled by remember(messageId) { mutableStateOf<Boolean?>(null) }
+    val expanded = userToggled ?: (isStreaming && isWaitingForText)
 
     Surface(
         shape = RoundedCornerShape(14.dp),
@@ -103,7 +105,7 @@ fun AgentStepCard(
                 shape = RoundedCornerShape(14.dp),
             )
             .clip(RoundedCornerShape(14.dp))
-            .clickable { expanded = !expanded },
+            .clickable { userToggled = !expanded },
     ) {
         Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
             Row(
@@ -122,9 +124,15 @@ fun AgentStepCard(
                 }
                 Spacer(Modifier.width(8.dp))
                 val summary = buildString {
-                    if (thinking.isNotBlank()) append("思考过程")
-                    if (thinking.isNotBlank() && toolCalls.isNotEmpty()) append(" · ")
-                    if (toolCalls.isNotEmpty()) append("${toolCalls.size} 次工具调用")
+                    if (isStreaming && isWaitingForText && toolCalls.isNotEmpty()) {
+                        val last = toolCalls.last()
+                        append("正在执行 ${last.name}")
+                        if (toolCalls.size > 1) append(" (共 ${toolCalls.size} 步)")
+                    } else {
+                        if (thinking.isNotBlank()) append("思考过程")
+                        if (thinking.isNotBlank() && toolCalls.isNotEmpty()) append(" · ")
+                        if (toolCalls.isNotEmpty()) append("${toolCalls.size} 次工具调用")
+                    }
                 }
                 Text(
                     text = summary,

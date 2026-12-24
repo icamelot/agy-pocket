@@ -370,3 +370,154 @@ async def test_desktop_session_discovery_artifacts_resume_and_queue(tmp_path: Pa
             tpath.write_text("\n".join(existing_lines), encoding="utf-8")
             synced_detail = (await client.get(f"/api/sessions/{real_sid}", headers=AUTH_HEADERS)).json()
             assert any("Synced desktop reply!" in m["content"] for m in synced_detail["messages"])
+
+
+async def test_v04_project_id_resolution_and_rich_stream_parsing(tmp_path: Path):
+    from app.agy_runner import RunOverrides, build_agy_command, parse_stream_json_line
+    from app.agy_store import AgyLocalStore
+    from app.db import Database
+
+    # 1. Verify rich tool_info parameters + output + thinking_tokens status parsing
+    ev_active = parse_stream_json_line(
+        json.dumps(
+            {
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": "conv-rich",
+                    "step_index": 2,
+                    "state": "ACTIVE",
+                    "step_type": "tool",
+                    "tool_name": "run_command",
+                    "tool_info": {"name": "run_command", "parameters": {"CommandLine": "pwd"}},
+                },
+            }
+        )
+    )
+    assert ev_active is not None
+    assert ev_active.kind == "tool"
+    assert ev_active.tool_name == "run_command"
+    assert ev_active.tool_summary == "pwd"
+    assert ev_active.tool_output is None
+
+    ev_done = parse_stream_json_line(
+        json.dumps(
+            {
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": "conv-rich",
+                    "step_index": 2,
+                    "state": "DONE",
+                    "step_type": "tool",
+                    "tool_name": "run_command",
+                    "duration_seconds": 0.37,
+                    "tool_info": {
+                        "name": "run_command",
+                        "parameters": {"CommandLine": "pwd"},
+                        "output": "/tmp\n",
+                    },
+                },
+            }
+        )
+    )
+    assert ev_done is not None
+    assert ev_done.kind == "tool"
+    assert ev_done.tool_summary == "pwd"
+    assert ev_done.tool_output == "/tmp"
+
+    ev_think = parse_stream_json_line(
+        json.dumps(
+            {
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": "conv-rich",
+                    "step_index": 1,
+                    "state": "DONE",
+                    "step_type": "agent_response",
+                    "duration_seconds": 4.71,
+                    "usage": {"input_tokens": 1200, "output_tokens": 150, "thinking_tokens": 114},
+                },
+            }
+        )
+    )
+    assert ev_think is not None
+    assert ev_think.kind == "status"
+    assert "114 tokens" in (ev_think.status_label or "")
+
+    # 2. Verify resolve_project_id matches workdir & skips default-cli-project
+    data_dir = tmp_path / "agy-data"
+    ws_dir = tmp_path / "my-proj"
+    ws_dir.mkdir()
+    seeded_conv_id = _seed_fake_desktop_agy(data_dir, ws_dir)
+    # Update project_id in seeded DB to a real UUID (and verify default-cli-project is skipped)
+    conn = sqlite3.connect(str(data_dir / "conversation_summaries.db"))
+    conn.execute("UPDATE conversation_summaries SET project_id = 'default-cli-project'")
+    conn.execute("UPDATE conversation_summaries SET project_id = ? WHERE conversation_id = ?", ("proj-uuid-999", seeded_conv_id))
+    conn.commit()
+    conn.close()
+
+    settings = _make_settings(tmp_path, "agy", data_dir, ws_dir)
+    store = AgyLocalStore(settings)
+    assert store.resolve_project_id(workdir=str(ws_dir)) == "proj-uuid-999"
+    cmd_new = build_agy_command(settings, "hello", overrides=RunOverrides(project_id="proj-uuid-999"))
+    assert "--project" in cmd_new and "proj-uuid-999" in cmd_new
+    cmd_resume = build_agy_command(settings, "hello", agy_conversation_id=seeded_conv_id, overrides=RunOverrides(project_id="proj-uuid-999"))
+    assert "--resume" in cmd_resume and "--project" not in cmd_resume
+
+    # 3. Verify db.append_event merges ACTIVE -> DONE by step_index AND keeps repeated identical calls distinct
+    db = Database(tmp_path / "merge.db")
+    await db.init()
+    try:
+        sess = await db.create_session(title="Merge Test", workdir=str(ws_dir))
+        turn = await db.create_turn(sess["id"], "run pwd twice")
+        run_id = turn["run"]["id"]
+        await db.append_event(
+            run_id,
+            "tool",
+            {"name": "run_command", "summary": "pwd", "step_index": 2},
+            tool_call={"name": "run_command", "summary": "pwd", "step_index": 2},
+        )
+        await db.append_event(
+            run_id,
+            "tool",
+            {"name": "run_command", "summary": "pwd", "step_index": 2, "output": "/tmp"},
+            tool_call={"name": "run_command", "summary": "pwd", "step_index": 2, "output": "/tmp"},
+        )
+        await db.append_event(
+            run_id,
+            "tool",
+            {"name": "run_command", "summary": "pwd", "step_index": 5, "output": "0"},
+            tool_call={"name": "run_command", "summary": "pwd", "step_index": 5, "output": "0"},
+        )
+        msgs = await db.get_messages(sess["id"])
+        asst = [m for m in msgs if m["role"] == "assistant"][0]
+        assert len(asst["tool_calls"]) == 2
+        assert asst["tool_calls"][0]["output"] == "/tmp"
+        assert asst["tool_calls"][1]["output"] == "0"
+    finally:
+        await db.close()
+
+    # 4. Verify falsy tool outputs (0 / False) and malformed %00 workspace URIs are handled safely
+    ev_zero = parse_stream_json_line(
+        json.dumps(
+            {
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": "conv-rich",
+                    "step_index": 9,
+                    "state": "DONE",
+                    "step_type": "tool",
+                    "tool_name": "check_count",
+                    "tool_info": {"name": "check_count", "output": 0},
+                },
+            }
+        )
+    )
+    assert ev_zero is not None and ev_zero.tool_output == "0" and ev_zero.step_index == 9
+    conn = sqlite3.connect(str(data_dir / "conversation_summaries.db"))
+    conn.execute(
+        "UPDATE conversation_summaries SET workspace_uris = ? WHERE conversation_id = ?",
+        ('["file:///bad%00path"]', seeded_conv_id),
+    )
+    conn.commit()
+    conn.close()
+    assert store.resolve_project_id(workdir=str(ws_dir)) == ""

@@ -232,6 +232,54 @@ class AgyLocalStore:
         finally:
             conn.close()
 
+    def resolve_project_id(self, *, workdir: str = "", conv_id: str | None = None) -> str:
+        """Resolve official Antigravity project_id so mobile sessions appear in the same Web Project."""
+        conn = self._open_summaries_ro()
+        if conn is None:
+            return ""
+        try:
+            if conv_id:
+                row = conn.execute(
+                    "SELECT project_id FROM conversation_summaries WHERE conversation_id = ?",
+                    (conv_id,),
+                ).fetchone()
+                if row is not None:
+                    pid = (row["project_id"] or "").strip()
+                    if pid and pid != "default-cli-project":
+                        return pid
+
+            if workdir:
+                try:
+                    norm = str(Path(workdir).expanduser().resolve())
+                except (OSError, ValueError):
+                    norm = workdir
+                rows = conn.execute(
+                    """
+                    SELECT project_id, workspace_uris
+                    FROM conversation_summaries
+                    WHERE project_id IS NOT NULL
+                      AND project_id != ''
+                      AND project_id != 'default-cli-project'
+                      AND (parent_conversation_id = '' OR parent_conversation_id IS NULL)
+                    ORDER BY last_modified_time DESC
+                    LIMIT 200
+                    """
+                ).fetchall()
+                for row in rows:
+                    uris = parse_workspace_uris(row["workspace_uris"] or "")
+                    for u in uris:
+                        try:
+                            if str(Path(u).expanduser().resolve()) == norm:
+                                return str(row["project_id"]).strip()
+                        except (OSError, ValueError):
+                            if u == norm:
+                                return str(row["project_id"]).strip()
+            return ""
+        except (sqlite3.Error, ValueError, OSError):
+            return ""
+        finally:
+            conn.close()
+
     def get_conversation_meta(self, conv_id: str) -> dict[str, Any] | None:
         conn = self._open_summaries_ro()
         if conn is None:
@@ -582,9 +630,45 @@ class AgyLocalStore:
         except json.JSONDecodeError:
             return {"ok": True, "description": "", "groups": [], "raw_text": out.strip()}
 
+    async def get_remote_control_status(self, *, force_refresh: bool = False) -> dict[str, Any]:
+        now = time.monotonic()
+        cached = self._cache.get("remote_control")
+        if not force_refresh and cached and now - cached[0] < 15:
+            return cached[1]
+
+        active = False
+        instance_name = ""
+        signed_in_as = ""
+        try:
+            rc, out, _ = await self._run_agy_cli("remote-control", "status", timeout=10.0)
+        except OSError:
+            rc, out = 127, ""
+        if rc == 0 and out:
+            for line in out.splitlines():
+                low = line.lower().strip()
+                if low.startswith("daemon status:"):
+                    status_val = low.split(":", 1)[1].strip()
+                    active = status_val == "active"
+                elif low.startswith("instance name:"):
+                    val = line.split(":", 1)[1].strip()
+                    if "(" in val:
+                        val = val.split("(", 1)[0].strip()
+                    if not val.lower().startswith("not assigned"):
+                        instance_name = val
+                elif low.startswith("signed in as:"):
+                    signed_in_as = line.split(":", 1)[1].strip()
+        result = {
+            "active": active,
+            "instance_name": instance_name,
+            "signed_in_as": signed_in_as,
+        }
+        self._cache["remote_control"] = (now, result)
+        return result
+
     async def get_environment(self) -> dict[str, Any]:
         mcp_rc, mcp_out, _ = await self._run_agy_cli("mcp", "list", timeout=15.0)
         plug_rc, plug_out, _ = await self._run_agy_cli("plugin", "list", timeout=15.0)
+        rc_status = await self.get_remote_control_status(force_refresh=True)
         skills = [c for c in self.list_commands() if c["source"] == "skill"]
         return {
             "mcp_text": mcp_out.strip() if mcp_rc == 0 else "Unavailable",
@@ -594,4 +678,7 @@ class AgyLocalStore:
             "default_workdir": str(self.settings.agy_workdir),
             "default_mode": self.settings.agy_mode or "default",
             "default_model": self.settings.agy_model or "default",
+            "remote_control": rc_status,
+            "remote_control_active": bool(rc_status.get("active")),
+            "remote_control_instance": rc_status.get("instance_name") or "",
         }

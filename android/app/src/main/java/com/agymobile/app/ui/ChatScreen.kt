@@ -257,10 +257,11 @@ fun ChatScreen(
         }
     }
 
-    val lastMessageLen = uiState.messages.lastOrNull()?.let { it.content.length + it.thinking.length } ?: 0
+    val lastMessageLen = uiState.messages.lastOrNull()?.let { it.content.length + it.thinking.length + it.toolCalls.size * 16 } ?: 0
     LaunchedEffect(uiState.messages.size, lastMessageLen) {
         if (uiState.messages.isNotEmpty() && isNearBottom) {
-            listState.scrollToItem(uiState.messages.lastIndex)
+            // Large scrollOffset keeps the bottom-most line of tall streaming messages pinned in view
+            listState.scrollToItem(index = uiState.messages.lastIndex, scrollOffset = 1_000_000)
         }
     }
 
@@ -448,6 +449,7 @@ fun ChatScreen(
                                     MessageItem(
                                         message = message,
                                         isActiveStreaming = uiState.activeRun?.assistantMessageId == message.id,
+                                        liveStatusLabel = if (uiState.activeRun?.assistantMessageId == message.id) uiState.liveStatusLabel else null,
                                         showRegenerate = isLastAssistant && uiState.activeRun == null && !uiState.isExternalRunning,
                                         onEditResend = { text -> inputText = text },
                                         onRegenerate = vm::regenerateLastTurn,
@@ -517,11 +519,12 @@ fun ChatScreen(
                         .take(18)
                 }
 
+                val effortPart = if (uiState.currentEffort.isNotBlank()) " · ${uiState.currentEffort}" else ""
                 FloatingPillComposer(
                     text = inputText,
                     onTextChange = { inputText = it },
                     isGenerating = uiState.activeRun != null || uiState.isSending,
-                    contextChipLabel = "$modelShortLabel · ${uiState.currentMode.ifBlank { "auto" }}",
+                    contextChipLabel = "$modelShortLabel$effortPart · ${uiState.currentMode.ifBlank { "auto" }}",
                     onOpenAttachMenu = { showAttachMenu = true },
                     onOpenParams = vm::openParamsSheet,
                     onSend = {
@@ -953,6 +956,7 @@ private fun EmptyChatWelcome(
 private fun MessageItem(
     message: MessageDto,
     isActiveStreaming: Boolean,
+    liveStatusLabel: String? = null,
     showRegenerate: Boolean,
     onEditResend: (String) -> Unit,
     onRegenerate: () -> Unit,
@@ -1085,23 +1089,16 @@ private fun MessageItem(
                     thinking = message.thinking,
                     toolCalls = message.toolCalls,
                     isStreaming = isActiveStreaming,
+                    isWaitingForText = message.content.isBlank(),
                     modifier = Modifier.padding(bottom = 10.dp),
                 )
             }
 
             if (message.content.isBlank() && isActiveStreaming) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(vertical = 6.dp),
-                ) {
-                    BreathingDot(color = MaterialTheme.colorScheme.primary, sizeDp = 8)
-                    Spacer(Modifier.width(10.dp))
-                    Text(
-                        text = "正在思考与生成...",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
+                StreamingWaitIndicator(
+                    messageId = message.id,
+                    statusLabel = liveStatusLabel ?: "正在思考与生成...",
+                )
             } else {
                 MarkdownText(
                     markdown = message.content,
@@ -1361,6 +1358,43 @@ private fun QueuedMessagesStrip(queued: List<QueuedMessageDto>, onRemove: (Strin
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun StreamingWaitIndicator(
+    messageId: String,
+    statusLabel: String,
+) {
+    var elapsedTenths by remember(messageId) { mutableStateOf(0) }
+    LaunchedEffect(messageId) {
+        val started = System.currentTimeMillis()
+        while (true) {
+            delay(200L)
+            elapsedTenths = ((System.currentTimeMillis() - started) / 100L).toInt()
+        }
+    }
+    val elapsedStr = String.format(Locale.US, "%.1fs", elapsedTenths / 10.0)
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.padding(vertical = 6.dp),
+    ) {
+        BreathingDot(color = MaterialTheme.colorScheme.primary, sizeDp = 8)
+        Spacer(Modifier.width(10.dp))
+        Text(
+            text = statusLabel,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
+        )
+        Spacer(Modifier.width(8.dp))
+        Text(
+            text = elapsedStr,
+            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+        )
     }
 }
 

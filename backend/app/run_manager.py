@@ -34,9 +34,10 @@ def format_prompt_with_attachments(prompt: str, attachments: list[dict[str, Any]
 class RunManager:
     """Manages detached background `agy` runs, lossless SSE replay/tailing, queues, and external watch."""
 
-    def __init__(self, settings: Settings, db: Database) -> None:
+    def __init__(self, settings: Settings, db: Database, store: AgyLocalStore | None = None) -> None:
         self.settings = settings
         self.db = db
+        self.store = store
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._procs: dict[str, asyncio.subprocess.Process] = {}
         self._cancel_requested: set[str] = set()
@@ -164,7 +165,7 @@ class RunManager:
 
         stderr_tail: deque[str] = deque(maxlen=50)
         accumulated_parts: list[str] = []
-        seen_tools: set[tuple[str, str]] = set()
+        seen_tools: set[Any] = set()
         saved_conv_id = agy_conversation_id
         terminal_emitted = False
         completed_successfully = False
@@ -173,7 +174,7 @@ class RunManager:
 
         start_mono = asyncio.get_running_loop().time()
         try:
-            await self._emit(run_id, "status", {"label": "Starting agy..."})
+            await self._emit(run_id, "status", {"label": "正在启动 Antigravity..."})
 
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -207,7 +208,7 @@ class RunManager:
                     await self._emit(
                         run_id,
                         "status",
-                        {"label": "Thinking...", "conversation_id": saved_conv_id},
+                        {"label": "已连接，正在深度思考...", "conversation_id": saved_conv_id},
                     )
                 elif parsed.kind == "delta" and parsed.text:
                     accumulated_parts.append(parsed.text)
@@ -225,9 +226,21 @@ class RunManager:
                         thinking_delta=parsed.thinking,
                     )
                 elif parsed.kind == "tool" and parsed.tool_name:
-                    tc_key = (parsed.tool_name, parsed.tool_summary or "")
-                    tc_payload = {"name": parsed.tool_name, "summary": parsed.tool_summary or ""}
-                    persist_tc = tc_payload if tc_key not in seen_tools else None
+                    tc_key: Any = (
+                        ("step", parsed.step_index)
+                        if parsed.step_index is not None
+                        else ("name_summary", parsed.tool_name, parsed.tool_summary or "")
+                    )
+                    tc_payload: dict[str, Any] = {
+                        "name": parsed.tool_name,
+                        "summary": parsed.tool_summary or "",
+                    }
+                    if parsed.step_index is not None:
+                        tc_payload["step_index"] = parsed.step_index
+                    if parsed.tool_output is not None:
+                        tc_payload["output"] = parsed.tool_output
+                    # Persist on first sight OR when DONE brings output snippet
+                    persist_tc = tc_payload if (tc_key not in seen_tools or parsed.tool_output is not None) else None
                     seen_tools.add(tc_key)
                     await self._emit(
                         run_id,
@@ -235,6 +248,9 @@ class RunManager:
                         {
                             "name": parsed.tool_name,
                             "summary": parsed.tool_summary or "",
+                            "output": parsed.tool_output if parsed.tool_output is not None else "",
+                            "state": parsed.step_state or "",
+                            "step_index": parsed.step_index,
                             "label": parsed.status_label or parsed.tool_name,
                         },
                         tool_call=persist_tc,
@@ -432,6 +448,14 @@ class RunManager:
 
             sc = turn["session_config"]
             qov = turn.get("queued_overrides") or {}
+            effective_workdir = qov.get("workdir") or sc["workdir"] or str(self.settings.agy_workdir)
+            resolved_project_id = ""
+            if self.store is not None:
+                resolved_project_id = await asyncio.to_thread(
+                    self.store.resolve_project_id,
+                    workdir=effective_workdir,
+                    conv_id=turn["agy_conversation_id"],
+                )
             overrides = RunOverrides(
                 workdir=qov.get("workdir") or sc["workdir"],
                 model=qov.get("model") or sc["model"],
@@ -439,6 +463,7 @@ class RunManager:
                 mode=qov.get("mode") or sc["mode"],
                 sandbox=qov["sandbox"] if "sandbox" in qov and qov["sandbox"] is not None else sc["sandbox"],
                 add_dirs=qov.get("add_dirs") or sc["add_dirs"],
+                project_id=resolved_project_id,
             )
             prompt_text = format_prompt_with_attachments(turn["prompt"], turn.get("attachments"))
             self.start_run(
@@ -548,7 +573,7 @@ class RunManager:
         conv_id: str,
         store: AgyLocalStore,
         *,
-        poll_interval: float = 1.2,
+        poll_interval: float = 0.5,
     ) -> AsyncIterator[dict[str, Any]]:
         """Live-tail an externally running desktop `agy` conversation via transcript.jsonl."""
         last_signature: tuple[int, int, int] | None = None

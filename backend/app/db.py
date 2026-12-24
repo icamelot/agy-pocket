@@ -56,6 +56,7 @@ class Database:
         self._conn = await aiosqlite.connect(str(self.db_path))
         self._conn.row_factory = aiosqlite.Row
         await self._conn.execute("PRAGMA journal_mode=WAL;")
+        await self._conn.execute("PRAGMA synchronous=NORMAL;")
         await self._conn.execute("PRAGMA foreign_keys=ON;")
         await self._conn.execute("PRAGMA busy_timeout=5000;")
         await self._conn.executescript(
@@ -1035,7 +1036,31 @@ class Database:
                     )
                     tc_row = await cur_tc.fetchone()
                     existing_tcs = _loads_json_list(tc_row["tool_calls_json"] if tc_row else "[]")
-                    existing_tcs.append(tool_call)
+                    step_idx = tool_call.get("step_index")
+                    matched_idx: int | None = None
+                    if step_idx is not None:
+                        for i in range(len(existing_tcs) - 1, -1, -1):
+                            if isinstance(existing_tcs[i], dict) and existing_tcs[i].get("step_index") == step_idx:
+                                matched_idx = i
+                                break
+                    elif (
+                        existing_tcs
+                        and isinstance(existing_tcs[-1], dict)
+                        and existing_tcs[-1].get("step_index") is None
+                        and existing_tcs[-1].get("name") == tool_call.get("name")
+                        and existing_tcs[-1].get("summary", "") == tool_call.get("summary", "")
+                    ):
+                        matched_idx = len(existing_tcs) - 1
+
+                    if matched_idx is not None:
+                        merged_tc = dict(existing_tcs[matched_idx])
+                        if tool_call.get("output") is not None and tool_call.get("output") != "":
+                            merged_tc["output"] = tool_call["output"]
+                        if tool_call.get("summary"):
+                            merged_tc["summary"] = tool_call["summary"]
+                        existing_tcs[matched_idx] = merged_tc
+                    else:
+                        existing_tcs.append(tool_call)
                     await self.conn.execute(
                         "UPDATE messages SET tool_calls_json = ?, updated_at = ? WHERE id = ?",
                         (json.dumps(existing_tcs, ensure_ascii=False), now, assistant_msg_id),

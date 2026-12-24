@@ -476,6 +476,9 @@ class AgyApiClient(
                                 name = payload.name,
                                 summary = payload.summary,
                                 label = payload.label.ifBlank { payload.name },
+                                output = payload.output,
+                                state = payload.state,
+                                stepIndex = payload.stepIndex,
                             )
                         )
                     }
