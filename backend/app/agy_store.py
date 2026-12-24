@@ -348,7 +348,7 @@ class AgyLocalStore:
                     continue
                 messages.append(
                     {
-                        "id": f"tr-{conv_id}-{step_index}",
+                        "id": f"tr-{conv_id}-{step_index}-{idx}",
                         "session_id": sid,
                         "role": "user",
                         "content": text,
@@ -365,7 +365,7 @@ class AgyLocalStore:
             elif step_type == "PLANNER_RESPONSE":
                 if current_asst is None:
                     current_asst = {
-                        "id": f"tr-{conv_id}-{step_index}",
+                        "id": f"tr-{conv_id}-{step_index}-{idx}",
                         "session_id": sid,
                         "role": "assistant",
                         "content": "",

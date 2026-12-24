@@ -359,3 +359,14 @@ async def test_desktop_session_discovery_artifacts_resume_and_queue(tmp_path: Pa
             assert bad_dot.status_code == 404 or bad_dot.json()["artifacts"] == []
             bad_art_c = await client.get("/api/conversations/%2e%2e/artifacts/content?path=passwd", headers=AUTH_HEADERS)
             assert bad_art_c.status_code in (400, 404)
+
+            # 7. External Web/Desktop turns appended to transcript.jsonl sync back into already-imported mobile session!
+            tpath = data_dir / "brain" / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+            existing_lines = tpath.read_text(encoding="utf-8").splitlines()
+            existing_lines.extend([
+                json.dumps({"step_index": 20, "type": "USER_INPUT", "content": "New turn from desktop web", "created_at": "2026-12-24T23:59:00Z"}),
+                json.dumps({"step_index": 21, "type": "PLANNER_RESPONSE", "content": "Synced desktop reply!", "created_at": "2026-12-24T23:59:05Z"}),
+            ])
+            tpath.write_text("\n".join(existing_lines), encoding="utf-8")
+            synced_detail = (await client.get(f"/api/sessions/{real_sid}", headers=AUTH_HEADERS)).json()
+            assert any("Synced desktop reply!" in m["content"] for m in synced_detail["messages"])

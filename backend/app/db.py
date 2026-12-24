@@ -487,6 +487,69 @@ class Database:
             )
             await self.conn.commit()
 
+    async def sync_transcript_messages(
+        self,
+        session_id: str,
+        transcript_messages: list[dict[str, Any]],
+        *,
+        new_title: str | None = None,
+        new_updated_at: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Replace non-streaming cached messages when authoritative `agy` transcript has newer turns."""
+        async with self._write_lock:
+            try:
+                active = await self.conn.execute(
+                    "SELECT id FROM runs WHERE session_id = ? AND status = 'running' LIMIT 1",
+                    (session_id,),
+                )
+                if await active.fetchone() is not None:
+                    return await self.get_messages(session_id)
+
+                await self.conn.execute(
+                    "DELETE FROM messages WHERE session_id = ? AND status != 'error'",
+                    (session_id,),
+                )
+                for m in transcript_messages:
+                    usage_val = m.get("usage")
+                    usage_str = json.dumps(usage_val, ensure_ascii=False) if isinstance(usage_val, dict) else None
+                    await self.conn.execute(
+                        """
+                        INSERT INTO messages(
+                            id, session_id, role, content, thinking, tool_calls_json,
+                            attachments_json, usage_json, status, run_id, created_at, updated_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+                        """,
+                        (
+                            uuid.uuid4().hex,
+                            session_id,
+                            m["role"],
+                            m.get("content", ""),
+                            m.get("thinking", ""),
+                            json.dumps(m.get("tool_calls", []), ensure_ascii=False),
+                            json.dumps(m.get("attachments", []), ensure_ascii=False),
+                            usage_str,
+                            m.get("status", "done"),
+                            m.get("created_at") or utc_now_iso(),
+                            m.get("updated_at") or utc_now_iso(),
+                        ),
+                    )
+                if new_title:
+                    await self.conn.execute(
+                        "UPDATE sessions SET title = ?, updated_at = COALESCE(?, updated_at) WHERE id = ?",
+                        (new_title, new_updated_at, session_id),
+                    )
+                elif new_updated_at:
+                    await self.conn.execute(
+                        "UPDATE sessions SET updated_at = ? WHERE id = ?",
+                        (new_updated_at, session_id),
+                    )
+                await self.conn.commit()
+            except BaseException:
+                await self.conn.rollback()
+                raise
+        return await self.get_messages(session_id)
+
     async def import_transcript_messages(self, session_id: str, transcript_messages: list[dict[str, Any]]) -> None:
         """Seed imported desktop transcript turns if the local session has no messages yet."""
         async with self._write_lock:

@@ -490,7 +490,11 @@ async def list_sessions(
                     linked["active_run_status"] = "running"
                 if (d["updated_at"] or "") > (linked.get("updated_at") or ""):
                     linked["updated_at"] = d["updated_at"]
-                if not linked.get("last_message_preview") and d.get("preview"):
+                    if d.get("preview"):
+                        linked["last_message_preview"] = d["preview"]
+                    if d.get("title") and linked.get("title") in {"New Chat", "(未命名会话)", ""}:
+                        linked["title"] = d["title"]
+                elif not linked.get("last_message_preview") and d.get("preview"):
                     linked["last_message_preview"] = d["preview"]
                 continue
 
@@ -647,12 +651,37 @@ async def get_session_detail(
     subagents_count = 0
     if conv_id:
         meta = await asyncio.to_thread(store.get_conversation_meta, conv_id)
-        if meta and meta["is_external_running"] and detail["active_run"] is None:
-            is_external_running = True
-            # When computer is actively running a linked session, read fresh transcript live
+        if detail["active_run"] is None:
+            is_external_running = bool(meta and meta["is_external_running"])
+            # Always reconcile idle linked sessions against authoritative agy transcript.jsonl
+            # so turns added from Web/Desktop/CLI appear immediately on mobile!
             live_msgs, _ = await asyncio.to_thread(store.read_transcript, conv_id, session_id=session["id"])
-            if len(live_msgs) >= len(detail["messages"]):
-                detail["messages"] = live_msgs
+            local_non_error = [m for m in detail["messages"] if m.get("status") != "error"]
+            live_last_ts = live_msgs[-1].get("updated_at", "") if live_msgs else ""
+            local_last_ts = local_non_error[-1].get("updated_at", "") if local_non_error else ""
+            has_newer_transcript = bool(
+                live_msgs
+                and (
+                    len(live_msgs) > len(local_non_error)
+                    or (live_last_ts and live_last_ts > local_last_ts)
+                    or (len(live_msgs) == len(local_non_error) and live_msgs[-1].get("content", "") != local_non_error[-1].get("content", ""))
+                )
+            )
+            if is_external_running:
+                if live_msgs:
+                    detail["messages"] = live_msgs
+            elif has_newer_transcript:
+                meta_title = meta.get("title") if meta else None
+                meta_updated = meta.get("updated_at") if meta else live_last_ts
+                synced = await db.sync_transcript_messages(
+                    session["id"],
+                    live_msgs,
+                    new_title=meta_title if session.get("title") in {"New Chat", "(未命名会话)", ""} else None,
+                    new_updated_at=meta_updated or None,
+                )
+                detail["messages"] = synced
+                if meta_updated:
+                    session["updated_at"] = meta_updated
         artifacts_count = len(await asyncio.to_thread(store.list_artifacts, conv_id))
         subagents_count = len(await asyncio.to_thread(store.list_subagents, conv_id))
 
