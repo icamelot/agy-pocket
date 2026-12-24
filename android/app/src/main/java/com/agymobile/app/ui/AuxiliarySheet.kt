@@ -38,6 +38,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
@@ -81,7 +82,12 @@ data class OpenedArtifact(
 
 data class AuxiliaryState(
     val visible: Boolean = false,
-    val isLoading: Boolean = false,
+    val isLoadingArtifacts: Boolean = false,
+    val isLoadingDiff: Boolean = false,
+    val isLoadingSubagents: Boolean = false,
+    val isOpeningArtifact: Boolean = false,
+    val artifactsLoaded: Boolean = false,
+    val subagentsLoaded: Boolean = false,
     val artifacts: List<ArtifactItemDto> = emptyList(),
     val openedArtifact: OpenedArtifact? = null,
     val gitDiff: GitDiffResponse? = null,
@@ -103,6 +109,16 @@ fun AuxiliarySheet(
 
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var selectedTab by remember { mutableIntStateOf(0) }
+    val isCurrentTabRefreshing = when (selectedTab) {
+        0 -> state.isLoadingArtifacts || state.isOpeningArtifact
+        1 -> state.isLoadingDiff
+        else -> state.isLoadingSubagents
+    }
+    val showCurrentTabSpinner = when (selectedTab) {
+        0 -> (state.isLoadingArtifacts && !state.artifactsLoaded) || (state.isOpeningArtifact && state.openedArtifact == null)
+        1 -> state.isLoadingDiff && state.gitDiff == null
+        else -> state.isLoadingSubagents && !state.subagentsLoaded
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -120,7 +136,7 @@ fun AuxiliarySheet(
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Text(
-                    text = "辅助面板 (Artifacts / Diff / Subagents)",
+                    text = "产物、变更与子任务",
                     style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                 )
                 IconButton(onClick = onRefresh) {
@@ -146,11 +162,35 @@ fun AuxiliarySheet(
                 )
             }
 
-            Spacer(Modifier.height(10.dp))
+            if (isCurrentTabRefreshing && !showCurrentTabSpinner) {
+                LinearProgressIndicator(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(2.dp),
+                )
+            } else {
+                Spacer(Modifier.height(2.dp))
+            }
 
-            if (state.isLoading) {
+            Spacer(Modifier.height(8.dp))
+
+            if (showCurrentTabSpinner) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator()
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        CircularProgressIndicator()
+                        Text(
+                            text = when (selectedTab) {
+                                0 -> "正在读取产物..."
+                                1 -> "正在扫描 Git 变更..."
+                                else -> "正在加载子任务..."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
             } else {
                 when (selectedTab) {

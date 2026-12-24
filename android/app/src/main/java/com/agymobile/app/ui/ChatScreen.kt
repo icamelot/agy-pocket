@@ -2,6 +2,7 @@ package com.agymobile.app.ui
 
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.SystemClock
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -500,7 +501,14 @@ fun ChatScreen(
                 }
 
                 if (uiState.queuedMessages.isNotEmpty()) {
-                    QueuedMessagesStrip(queued = uiState.queuedMessages, onRemove = vm::removeQueuedMessage)
+                    QueuedMessagesStrip(
+                        queued = uiState.queuedMessages,
+                        onSendNow = { qid ->
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            vm.sendQueuedMessageNow(qid)
+                        },
+                        onRemove = vm::removeQueuedMessage,
+                    )
                 }
 
                 if (uiState.pendingAttachments.isNotEmpty() || uiState.isUploadingAttachment) {
@@ -512,21 +520,28 @@ fun ChatScreen(
                     )
                 }
 
-                val modelShortLabel = remember(uiState.currentModel, uiState.availableModels) {
-                    val found = uiState.availableModels.firstOrNull { it.id == uiState.currentModel }?.label
-                    (found ?: uiState.currentModel.ifBlank { "默认模型" })
-                        .replace("Gemini ", "")
-                        .take(18)
+                val modelShortLabel = remember(
+                    uiState.currentModel,
+                    uiState.availableModels,
+                    uiState.serverDefaultModelId,
+                    uiState.serverDefaultModelLabel,
+                ) {
+                    formatShortModelLabel(
+                        selectedModelId = uiState.currentModel,
+                        availableModels = uiState.availableModels,
+                        serverDefaultModelId = uiState.serverDefaultModelId,
+                        serverDefaultModelLabel = uiState.serverDefaultModelLabel,
+                    )
                 }
 
-                val effortPart = if (uiState.currentEffort.isNotBlank()) " · ${uiState.currentEffort}" else ""
+                val modeShort = uiState.currentMode.ifBlank { uiState.serverDefaultMode.ifBlank { "auto" } }
                 FloatingPillComposer(
                     text = inputText,
                     onTextChange = { inputText = it },
                     isGenerating = uiState.activeRun != null || uiState.isSending,
-                    contextChipLabel = "$modelShortLabel$effortPart · ${uiState.currentMode.ifBlank { "auto" }}",
+                    contextChipLabel = "$modelShortLabel · $modeShort",
                     onOpenAttachMenu = { showAttachMenu = true },
-                    onOpenParams = vm::openParamsSheet,
+                    onOpenParams = vm::openModelPicker,
                     onSend = {
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         val toSend = inputText
@@ -587,11 +602,11 @@ fun ChatScreen(
                 )
                 AttachOptionRow(
                     icon = Icons.Default.Tune,
-                    title = "模型、模式与推理强度",
-                    subtitle = "切换模型、plan/auto、effort 与沙箱策略",
+                    title = "切换模型与执行模式",
+                    subtitle = "二级快捷选择模型档位与 Auto / Plan 模式",
                     onClick = {
                         showAttachMenu = false
-                        vm.openParamsSheet()
+                        vm.openModelPicker()
                     },
                 )
                 Spacer(Modifier.height(16.dp))
@@ -607,6 +622,20 @@ fun ChatScreen(
         onDismiss = vm::dismissFolderPicker,
     )
 
+    ModelPickerSheet(
+        visible = uiState.showModelPicker,
+        selectedModelId = uiState.currentModel,
+        selectedMode = uiState.currentMode,
+        serverDefaultModelId = uiState.serverDefaultModelId,
+        serverDefaultModelLabel = uiState.serverDefaultModelLabel,
+        serverDefaultMode = uiState.serverDefaultMode,
+        availableModels = uiState.availableModels,
+        onSelectModel = vm::selectModelQuick,
+        onSelectMode = vm::selectModeQuick,
+        onOpenAdvancedParams = vm::openParamsSheet,
+        onDismiss = vm::dismissModelPicker,
+    )
+
     SessionParamsSheet(
         visible = uiState.showParamsSheet,
         title = uiState.currentSessionTitle,
@@ -614,11 +643,12 @@ fun ChatScreen(
         addDirs = uiState.currentAddDirs,
         selectedModel = uiState.currentModel,
         selectedMode = uiState.currentMode,
-        selectedEffort = uiState.currentEffort,
+        serverDefaultModelLabel = uiState.serverDefaultModelLabel,
         sandbox = uiState.currentSandbox,
         pinned = uiState.currentPinned,
         hasActiveSession = uiState.currentSessionId != null,
         availableModels = uiState.availableModels,
+        onOpenModelPicker = vm::openModelPicker,
         onPickWorkdir = {
             vm.dismissParamsSheet()
             vm.openFolderPicker(FolderPickerTarget.SESSION_WORKDIR)
@@ -1329,7 +1359,11 @@ private fun FileMentionPopup(files: List<FileSearchItem>, onSelect: (FileSearchI
 }
 
 @Composable
-private fun QueuedMessagesStrip(queued: List<QueuedMessageDto>, onRemove: (String) -> Unit) {
+private fun QueuedMessagesStrip(
+    queued: List<QueuedMessageDto>,
+    onSendNow: (String) -> Unit,
+    onRemove: (String) -> Unit,
+) {
     Surface(
         color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f),
         modifier = Modifier.fillMaxWidth(),
@@ -1344,7 +1378,11 @@ private fun QueuedMessagesStrip(queued: List<QueuedMessageDto>, onRemove: (Strin
                 color = MaterialTheme.colorScheme.primary,
             )
             queued.forEach { q ->
-                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
                     Text(
                         text = q.content,
                         style = MaterialTheme.typography.bodySmall,
@@ -1352,7 +1390,15 @@ private fun QueuedMessagesStrip(queued: List<QueuedMessageDto>, onRemove: (Strin
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
-                    IconButton(onClick = { onRemove(q.id) }, modifier = Modifier.size(24.dp)) {
+                    IconButton(onClick = { onSendNow(q.id) }, modifier = Modifier.size(28.dp)) {
+                        Icon(
+                            Icons.AutoMirrored.Filled.Send,
+                            contentDescription = "立即发送",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(15.dp),
+                        )
+                    }
+                    IconButton(onClick = { onRemove(q.id) }, modifier = Modifier.size(26.dp)) {
                         Icon(Icons.Default.Close, contentDescription = "取消排队", modifier = Modifier.size(14.dp))
                     }
                 }
@@ -1366,15 +1412,23 @@ private fun StreamingWaitIndicator(
     messageId: String,
     statusLabel: String,
 ) {
-    var elapsedTenths by remember(messageId) { mutableStateOf(0) }
+    var elapsedMs by remember(messageId) { mutableStateOf(0L) }
     LaunchedEffect(messageId) {
-        val started = System.currentTimeMillis()
+        val started = SystemClock.elapsedRealtime()
         while (true) {
-            delay(200L)
-            elapsedTenths = ((System.currentTimeMillis() - started) / 100L).toInt()
+            elapsedMs = (SystemClock.elapsedRealtime() - started).coerceAtLeast(0L)
+            delay(50L)
         }
     }
-    val elapsedStr = String.format(Locale.US, "%.1fs", elapsedTenths / 10.0)
+    val elapsedStr = remember(elapsedMs / 100L) {
+        val tenths = elapsedMs / 100L
+        if (tenths >= 600L) {
+            val totalSec = tenths / 10L
+            String.format(Locale.US, "%dm %02ds", totalSec / 60L, totalSec % 60L)
+        } else {
+            String.format(Locale.US, "%.1fs", tenths / 10.0)
+        }
+    }
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier.padding(vertical = 6.dp),
@@ -1392,8 +1446,11 @@ private fun StreamingWaitIndicator(
         Spacer(Modifier.width(8.dp))
         Text(
             text = elapsedStr,
-            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontFamily = FontFamily.Monospace,
+                fontFeatureSettings = "tnum",
+            ),
+            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
         )
     }
 }

@@ -190,7 +190,7 @@ async def _ensure_imported_session(
 
 @router.get("/healthz")
 async def healthz() -> dict[str, Any]:
-    return {"ok": True, "service": "agy-mobile-backend", "version": "0.4.0"}
+    return {"ok": True, "service": "agy-mobile-backend", "version": "0.5.0"}
 
 
 @router.get("/api/ping", dependencies=[Depends(require_auth)])
@@ -199,11 +199,14 @@ async def ping(
     store: AgyLocalStore = Depends(get_agy_store),
 ) -> dict[str, Any]:
     rc_status = await store.get_remote_control_status()
+    defaults = store.resolve_default_model()
     return {
         "ok": True,
-        "version": "0.4.0",
-        "agy_mode": settings.agy_mode or "default",
-        "agy_model": settings.agy_model or "default",
+        "version": "0.5.0",
+        "agy_mode": defaults["default_mode"],
+        "agy_model": defaults["default_model_label"],
+        "default_model_id": defaults["default_model_id"],
+        "default_model_label": defaults["default_model_label"],
         "default_workdir": str(settings.agy_workdir),
         "remote_control_active": bool(rc_status.get("active")),
         "remote_control_instance": rc_status.get("instance_name") or "",
@@ -216,7 +219,13 @@ async def get_models(
     store: AgyLocalStore = Depends(get_agy_store),
 ) -> dict[str, Any]:
     models = await store.get_models(force_refresh=refresh)
-    return {"models": models}
+    defaults = store.resolve_default_model(models)
+    return {
+        "models": models,
+        "default_model_id": defaults["default_model_id"],
+        "default_model_label": defaults["default_model_label"],
+        "default_mode": defaults["default_mode"],
+    }
 
 
 @router.get("/api/meta/usage", dependencies=[Depends(require_auth)])
@@ -234,8 +243,11 @@ async def get_commands(store: AgyLocalStore = Depends(get_agy_store)) -> dict[st
 
 
 @router.get("/api/meta/environment", dependencies=[Depends(require_auth)])
-async def get_environment(store: AgyLocalStore = Depends(get_agy_store)) -> dict[str, Any]:
-    return await store.get_environment()
+async def get_environment(
+    refresh: bool = Query(default=False),
+    store: AgyLocalStore = Depends(get_agy_store),
+) -> dict[str, Any]:
+    return await store.get_environment(force_refresh=refresh)
 
 
 # --- Projects & Filesystem Browser ---
@@ -842,6 +854,81 @@ async def delete_queued_message(
     if not deleted:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Queued message not found")
     return {"deleted": True, "id": queue_id}
+
+
+@router.post(
+    "/api/sessions/{session_id}/queue/{queue_id}/send-now",
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(require_auth)],
+)
+async def send_queued_message_now(
+    session_id: str,
+    queue_id: str,
+    db: Database = Depends(get_db),
+    run_manager: RunManager = Depends(get_run_manager),
+    store: AgyLocalStore = Depends(get_agy_store),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, Any]:
+    async with run_manager.session_lock(session_id):
+        try:
+            session = await db.get_session(session_id)
+        except SessionNotFoundError:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found")
+
+        queued_item = await db.get_queued_message(session_id, queue_id)
+        if queued_item is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Queued message not found")
+
+        ext_conv_id = session.get("agy_conversation_id")
+        if ext_conv_id:
+            ext_meta = await asyncio.to_thread(store.get_conversation_meta, ext_conv_id)
+            active_mobile = await db.get_active_run(session_id)
+            if ext_meta and ext_meta["is_external_running"] and active_mobile is None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="电脑端正在运行该会话，请等待当前轮完成后再接管续聊",
+                )
+
+        # Gracefully stop any active mobile run on this session before dispatching the selected queued item
+        await run_manager.cancel_session_active_run(session_id)
+
+        turn = await db.pop_and_create_queued_turn(session_id, queue_id=queue_id)
+        if turn is None:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Queued message could not be dispatched")
+
+        sc = turn["session_config"]
+        qov = turn.get("queued_overrides") or {}
+        effective_workdir = qov.get("workdir") or sc["workdir"] or str(settings.agy_workdir)
+        resolved_project_id = await asyncio.to_thread(
+            store.resolve_project_id,
+            workdir=effective_workdir,
+            conv_id=turn["agy_conversation_id"],
+        )
+        overrides = RunOverrides(
+            workdir=qov.get("workdir") or sc["workdir"],
+            model=qov.get("model") or sc["model"],
+            effort=qov.get("effort") or sc["effort"],
+            mode=qov.get("mode") or sc["mode"],
+            sandbox=qov["sandbox"] if "sandbox" in qov and qov["sandbox"] is not None else sc["sandbox"],
+            add_dirs=qov.get("add_dirs") or sc["add_dirs"],
+            project_id=resolved_project_id,
+        )
+        prompt_for_agy = format_prompt_with_attachments(turn["prompt"], turn.get("attachments"))
+        run_manager.start_run(
+            session_id=session_id,
+            run_id=turn["run"]["id"],
+            prompt=prompt_for_agy,
+            agy_conversation_id=turn["agy_conversation_id"],
+            overrides=overrides,
+        )
+
+    return {
+        "queued": False,
+        "session_id": session_id,
+        "user_message": turn["user_message"],
+        "assistant_message": turn["assistant_message"],
+        "run": turn["run"],
+    }
 
 
 # --- SSE Streams (Mobile Run + External Desktop Watch) ---

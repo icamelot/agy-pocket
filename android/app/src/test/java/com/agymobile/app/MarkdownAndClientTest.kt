@@ -1,12 +1,15 @@
 package com.agymobile.app
 
 import com.agymobile.app.data.AgyApiClient
+import com.agymobile.app.data.ModelOption
 import com.agymobile.app.data.SseEvent
 import com.agymobile.app.data.normalizeServerUrl
 import com.agymobile.app.ui.CodeHighlighter
 import com.agymobile.app.ui.MarkdownBlock
 import com.agymobile.app.ui.MarkdownParser
 import com.agymobile.app.ui.MathFormatter
+import com.agymobile.app.ui.formatShortModelLabel
+import com.agymobile.app.ui.groupModelFamilies
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
 import okhttp3.mockwebserver.MockResponse
@@ -107,5 +110,38 @@ class MarkdownAndClientTest {
         } finally {
             server.shutdown()
         }
+    }
+
+    @Test
+    fun modelFamilyGroupingAndDefaultLabelFormatting() {
+        val raw = listOf(
+            ModelOption("gemini-4-neon-high", "Gemini Neon (High)"),
+            ModelOption("gemini-4-neon-low", "Gemini Neon (Low)"),
+            ModelOption("gemini-4-neon-xhigh", "Gemini Neon (XHigh)"),
+            ModelOption("claude-opus-5-5-medium", "Claude Opus 5.5 (Medium)"),
+            ModelOption("claude-opus-5-5-low", "Claude Opus 5.5 (Low)"),
+        )
+        val families = groupModelFamilies(raw)
+        assertEquals(2, families.size)
+        assertEquals("Gemini Neon", families[0].name)
+        assertEquals(listOf("Low", "High", "XHigh"), families[0].variants.map { it.tierLabel })
+        assertEquals("Claude Opus 5.5", families[1].name)
+        assertEquals(listOf("Low", "Medium"), families[1].variants.map { it.tierLabel })
+
+        val defLabel = formatShortModelLabel(
+            selectedModelId = "",
+            availableModels = raw,
+            serverDefaultModelId = "gemini-4-neon-high",
+            serverDefaultModelLabel = "Gemini 4 Neon (High)",
+        )
+        assertEquals("Neon (High) · 默认", defLabel)
+
+        val pickedLabel = formatShortModelLabel(
+            selectedModelId = "claude-opus-5-5-medium",
+            availableModels = raw,
+            serverDefaultModelId = "gemini-4-neon-high",
+            serverDefaultModelLabel = "Gemini 4 Neon (High)",
+        )
+        assertEquals("Opus 5.5 (Medium)", pickedLabel)
     }
 }

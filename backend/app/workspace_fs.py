@@ -208,7 +208,7 @@ async def get_git_diff(
     if not root.exists() or not root.is_dir():
         return {"is_git_repo": False, "workdir": str(root), "branch": "", "files": [], "diff": "", "truncated": False}
 
-    async def run_git(*args: str) -> tuple[int, str]:
+    async def run_git(*args: str, timeout: float = 6.0) -> tuple[int, str]:
         proc = await asyncio.create_subprocess_exec(
             "git",
             *args,
@@ -217,15 +217,23 @@ async def get_git_diff(
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        out, _ = await proc.communicate()
+        try:
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            return 124, ""
         return proc.returncode or 0, out.decode("utf-8", errors="replace")
 
-    rc, branch_out = await run_git("rev-parse", "--abbrev-ref", "HEAD")
+    rc, branch_out = await run_git("rev-parse", "--abbrev-ref", "HEAD", timeout=3.0)
     if rc != 0:
         return {"is_git_repo": False, "workdir": str(root), "branch": "", "files": [], "diff": "", "truncated": False}
 
-    # Scope status and diff strictly to `.` so enclosing repos outside ALLOWED_ROOTS are never exposed.
-    _, status_out = await run_git("status", "--porcelain=v1", "--", ".")
+    # Scope status and diff strictly to `.` in parallel so enclosing repos outside ALLOWED_ROOTS are never exposed.
+    (_, status_out), (_, diff_out) = await asyncio.gather(
+        run_git("status", "--porcelain=v1", "--untracked-files=normal", "--", ".", timeout=6.0),
+        run_git("diff", "HEAD", "--", ".", timeout=6.0),
+    )
     files: list[dict[str, str]] = []
     for line in status_out.splitlines():
         if len(line) >= 4:
@@ -233,9 +241,8 @@ async def get_git_diff(
             file_path = line[3:].strip()
             files.append({"status": code, "path": file_path})
 
-    _, diff_out = await run_git("diff", "HEAD", "--", ".")
     if not diff_out.strip():
-        _, diff_out = await run_git("diff", "--", ".")
+        _, diff_out = await run_git("diff", "--", ".", timeout=5.0)
 
     truncated = len(diff_out) > max_diff_chars
     if truncated:

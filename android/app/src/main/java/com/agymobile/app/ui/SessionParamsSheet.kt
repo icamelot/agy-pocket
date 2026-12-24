@@ -51,19 +51,17 @@ fun SessionParamsSheet(
     addDirs: List<String>,
     selectedModel: String,
     selectedMode: String,
-    selectedEffort: String,
+    serverDefaultModelLabel: String,
     sandbox: Boolean?,
     pinned: Boolean,
     hasActiveSession: Boolean,
     availableModels: List<ModelOption>,
+    onOpenModelPicker: () -> Unit,
     onPickWorkdir: () -> Unit,
     onPickAddDir: () -> Unit,
     onRemoveAddDir: (String) -> Unit,
     onApply: (
         title: String,
-        model: String,
-        mode: String,
-        effort: String,
         sandbox: Boolean?,
         pinned: Boolean,
     ) -> Unit,
@@ -73,11 +71,17 @@ fun SessionParamsSheet(
 
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var editTitle by remember(title) { mutableStateOf(title) }
-    var model by remember(selectedModel) { mutableStateOf(selectedModel) }
-    var mode by remember(selectedMode) { mutableStateOf(selectedMode) }
-    var effort by remember(selectedEffort) { mutableStateOf(selectedEffort) }
     var sb by remember(sandbox) { mutableStateOf(sandbox) }
     var pin by remember(pinned) { mutableStateOf(pinned) }
+
+    val modelSummary = remember(selectedModel, availableModels, serverDefaultModelLabel) {
+        if (selectedModel.isNotBlank()) {
+            availableModels.firstOrNull { it.id == selectedModel }?.label ?: selectedModel
+        } else {
+            val def = serverDefaultModelLabel.takeIf { it.isNotBlank() && it != "default" } ?: "服务端默认"
+            "$def (默认)"
+        }
+    }
 
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
         Column(
@@ -88,7 +92,7 @@ fun SessionParamsSheet(
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Text(
-                text = "会话参数与运行路径",
+                text = "会话设置与运行路径",
                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
             )
 
@@ -101,6 +105,35 @@ fun SessionParamsSheet(
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
+
+            // Quick link to lightweight Model & Mode Picker
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("模型与执行模式", style = MaterialTheme.typography.labelLarge)
+                    Text(
+                        text = "$modelSummary · ${selectedMode.ifBlank { "auto" }}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                OutlinedButton(
+                    onClick = {
+                        onDismiss()
+                        onOpenModelPicker()
+                    },
+                ) {
+                    Text("切换模型")
+                }
+            }
+
+            HorizontalDivider()
 
             // Working directory selector
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -161,72 +194,15 @@ fun SessionParamsSheet(
 
             HorizontalDivider()
 
-            // Model picker
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("模型 (--model)", style = MaterialTheme.typography.labelLarge)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    FilterChip(
-                        selected = model.isBlank(),
-                        onClick = { model = "" },
-                        label = { Text("默认") },
-                    )
-                    availableModels.forEach { opt ->
-                        FilterChip(
-                            selected = model == opt.id,
-                            onClick = { model = opt.id },
-                            label = { Text(opt.label) },
-                        )
-                    }
-                }
-            }
-
-            // Execution mode
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("执行模式 (--mode)", style = MaterialTheme.typography.labelLarge)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    listOf("" to "默认(auto)", "auto" to "auto", "accept-edits" to "accept-edits", "plan" to "plan").forEach { (k, label) ->
-                        FilterChip(
-                            selected = mode == k,
-                            onClick = { mode = k },
-                            label = { Text(label) },
-                        )
-                    }
-                }
-            }
-
-            // Reasoning effort
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("推理强度 (--effort)", style = MaterialTheme.typography.labelLarge)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    listOf("" to "默认", "low" to "Low", "medium" to "Medium", "high" to "High", "xhigh" to "XHigh", "max" to "Max").forEach { (k, label) ->
-                        FilterChip(
-                            selected = effort == k,
-                            onClick = { effort = k },
-                            label = { Text(label) },
-                        )
-                    }
-                }
-            }
-
             // Sandbox policy (inherit server default | force on | force off)
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("沙箱模式 (--sandbox)", style = MaterialTheme.typography.labelLarge)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     FilterChip(
                         selected = sb == null,
                         onClick = { sb = null },
@@ -258,12 +234,12 @@ fun SessionParamsSheet(
 
             Button(
                 onClick = {
-                    onApply(editTitle, model, mode, effort, sb, pin)
+                    onApply(editTitle, sb, pin)
                     onDismiss()
                 },
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Text("应用参数")
+                Text("保存设置")
             }
 
             Spacer(Modifier.height(14.dp))

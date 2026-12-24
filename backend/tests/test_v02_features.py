@@ -521,3 +521,55 @@ async def test_v04_project_id_resolution_and_rich_stream_parsing(tmp_path: Path)
     conn.commit()
     conn.close()
     assert store.resolve_project_id(workdir=str(ws_dir)) == ""
+
+
+async def test_v05_default_model_resolution_and_queue_send_now(tmp_path: Path):
+    workspace = tmp_path / "v05_ws"
+    workspace.mkdir()
+    data_dir = tmp_path / "agy_data"
+    data_dir.mkdir()
+    (data_dir / "settings.json").write_text(
+        json.dumps({"model": "Gemini 4 Neon (High)", "agentMode": "accept-edits"}),
+        encoding="utf-8",
+    )
+
+    fake_agy = _make_fake_agy(tmp_path)
+    settings = _make_settings(tmp_path, str(fake_agy), data_dir, workspace)
+    app = create_app(settings)
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # 1. Default model resolved from settings.json even when AGY_MODEL=""
+            ping = (await client.get("/api/ping", headers=AUTH_HEADERS)).json()
+            assert ping["version"] == "0.5.0"
+            assert "Neon" in ping["default_model_label"]
+
+            models_resp = (await client.get("/api/meta/models", headers=AUTH_HEADERS)).json()
+            assert "default_model_label" in models_resp
+            assert "Neon" in models_resp["default_model_label"]
+
+            # 2. Queue send-now works when idle (and 404 for unknown queue_id)
+            sess = (await client.post("/api/sessions", headers=AUTH_HEADERS, json={"workdir": str(workspace)})).json()["session"]
+            sid = sess["id"]
+
+            # Enqueue directly via DB to test idle send-now cleanly
+            q = await app.state.db.enqueue_message(sid, "Run urgent check")
+            bad = await client.post(f"/api/sessions/{sid}/queue/nonexistent/send-now", headers=AUTH_HEADERS)
+            assert bad.status_code == 404
+
+            sent = await client.post(f"/api/sessions/{sid}/queue/{q['id']}/send-now", headers=AUTH_HEADERS)
+            assert sent.status_code == 202
+            body = sent.json()
+            assert body["queued"] is False
+            assert body["user_message"]["content"] == "Run urgent check"
+            assert body["run"]["status"] == "running"
+
+            # Wait for fake agy run to finish
+            for _ in range(40):
+                detail = (await client.get(f"/api/sessions/{sid}", headers=AUTH_HEADERS)).json()
+                if detail["active_run"] is None:
+                    break
+                await asyncio.sleep(0.05)
+            assert detail["queued_messages"] == []
+            assert any(m["role"] == "assistant" and m["status"] == "done" for m in detail["messages"])

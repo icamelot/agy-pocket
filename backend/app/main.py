@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 
@@ -31,20 +32,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if orphaned:
             logger.warning("Recovered %d orphaned running task(s) from previous crash/restart", orphaned)
         logger.info(
-            "AGY Pocket Backend v0.4 ready (host=%s port=%d agy_bin=%s mode=%s workdir=%s)",
+            "AGY Pocket Backend v0.5 ready (host=%s port=%d agy_bin=%s mode=%s workdir=%s)",
             resolved_settings.host,
             resolved_settings.port,
             resolved_settings.agy_bin,
             resolved_settings.agy_mode or "default",
             resolved_settings.agy_workdir,
         )
+        warmup_task = asyncio.create_task(agy_store.warmup(), name="agy-meta-warmup")
         try:
             yield
         finally:
+            warmup_task.cancel()
+            try:
+                await warmup_task
+            except asyncio.CancelledError:
+                pass
             await run_manager.shutdown()
             await db.close()
 
-    app = FastAPI(title="AGY Pocket Backend", version="0.4.0", lifespan=lifespan)
+    app = FastAPI(title="AGY Pocket Backend", version="0.5.0", lifespan=lifespan)
     app.state.settings = resolved_settings
     app.state.db = db
     app.state.run_manager = run_manager

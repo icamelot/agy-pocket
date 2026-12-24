@@ -43,7 +43,8 @@ import kotlin.math.roundToInt
 
 data class UsageEnvState(
     val visible: Boolean = false,
-    val isLoading: Boolean = false,
+    val isLoadingUsage: Boolean = false,
+    val isLoadingEnv: Boolean = false,
     val usage: UsageResponse? = null,
     val env: EnvironmentResponse? = null,
     val error: String? = null,
@@ -60,6 +61,12 @@ fun UsageAndEnvSheet(
 
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var tab by remember { mutableIntStateOf(0) }
+    val isActiveTabRefreshing = if (tab == 0) state.isLoadingUsage else state.isLoadingEnv
+    val showFullSpinner = if (tab == 0) {
+        state.isLoadingUsage && state.usage == null
+    } else {
+        state.isLoadingEnv && state.env == null
+    }
 
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
         Column(
@@ -87,11 +94,31 @@ fun UsageAndEnvSheet(
                 Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Skills / MCP / 环境") })
             }
 
-            Spacer(Modifier.height(12.dp))
+            if (isActiveTabRefreshing && !showFullSpinner) {
+                LinearProgressIndicator(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(2.dp),
+                )
+            } else {
+                Spacer(Modifier.height(2.dp))
+            }
 
-            if (state.isLoading) {
+            Spacer(Modifier.height(10.dp))
+
+            if (showFullSpinner) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator()
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        CircularProgressIndicator()
+                        Text(
+                            text = if (tab == 0) "正在拉取实时配额..." else "正在读取运行环境...",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
             } else {
                 Column(

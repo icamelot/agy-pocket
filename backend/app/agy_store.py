@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 import json
 import re
 import sqlite3
@@ -116,6 +117,58 @@ class AgyLocalStore:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self._cache: dict[str, tuple[float, Any]] = {}
+        self._locks: dict[str, asyncio.Lock] = {}
+
+    def _lock_for(self, key: str) -> asyncio.Lock:
+        lock = self._locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[key] = lock
+        return lock
+
+    def _read_cli_settings_json(self) -> dict[str, Any]:
+        settings_path = self.settings.agy_data_dir / "settings.json"
+        if not settings_path.exists():
+            return {}
+        try:
+            data = json.loads(settings_path.read_text(encoding="utf-8", errors="replace"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    def resolve_default_model(self, models: list[dict[str, str]] | None = None) -> dict[str, str]:
+        """Resolve real effective default model (id + human label) & mode from env override or agy settings.json."""
+        cli_cfg = self._read_cli_settings_json()
+        raw_model = (self.settings.agy_model or str(cli_cfg.get("model") or "")).strip()
+        raw_mode = (self.settings.agy_mode or str(cli_cfg.get("agentMode") or "auto")).strip() or "auto"
+
+        if models is None:
+            cached = self._cache.get("models")
+            models = cached[1] if cached else []
+
+        def _norm_label(s: str) -> str:
+            return re.sub(r"\s+", " ", s.lower().replace("gemini 4 ", "gemini ")).strip()
+
+        resolved_id = ""
+        resolved_label = raw_model
+        if raw_model and models:
+            raw_low = raw_model.lower()
+            raw_norm = _norm_label(raw_model)
+            for m in models:
+                mid = (m.get("id") or "").strip()
+                mlabel = (m.get("label") or "").strip()
+                if mid.lower() == raw_low or mlabel.lower() == raw_low or _norm_label(mlabel) == raw_norm:
+                    resolved_id = mid
+                    resolved_label = mlabel or mid
+                    break
+            if not resolved_id and not any(ch.isspace() for ch in raw_model):
+                resolved_id = raw_model
+
+        return {
+            "default_model_id": resolved_id,
+            "default_model_label": resolved_label or "default",
+            "default_mode": raw_mode,
+        }
 
     @property
     def summaries_db_path(self) -> Path:
@@ -593,92 +646,160 @@ class AgyLocalStore:
         if not force_refresh and cached and now - cached[0] < 300:
             return cached[1]
 
-        rc, out, _ = await self._run_agy_cli("models", timeout=20.0)
-        models: list[dict[str, str]] = []
-        if rc == 0:
-            for line in out.splitlines():
-                if "\t" in line:
-                    mid, label = line.split("\t", 1)
-                    mid = mid.strip()
-                    label = label.strip()
-                    if mid:
-                        models.append({"id": mid, "label": label or mid})
-        if models:
-            self._cache["models"] = (now, models)
-        return models
+        async with self._lock_for("models"):
+            now = time.monotonic()
+            cached = self._cache.get("models")
+            if not force_refresh and cached and now - cached[0] < 300:
+                return cached[1]
+
+            try:
+                rc, out, _ = await self._run_agy_cli("models", timeout=20.0)
+            except OSError:
+                rc, out = 127, ""
+            models: list[dict[str, str]] = []
+            if rc == 0:
+                for line in out.splitlines():
+                    if "\t" in line:
+                        mid, label = line.split("\t", 1)
+                        mid = mid.strip()
+                        label = label.strip()
+                        if mid:
+                            models.append({"id": mid, "label": label or mid})
+            if models:
+                self._cache["models"] = (time.monotonic(), models)
+                return models
+            return cached[1] if cached else []
 
     async def get_usage(self, *, force_refresh: bool = False) -> dict[str, Any]:
         now = time.monotonic()
         cached = self._cache.get("usage")
-        if not force_refresh and cached and now - cached[0] < 30:
+        if not force_refresh and cached and now - cached[0] < 120:
             return cached[1]
 
-        rc, out, err = await self._run_agy_cli("usage", "--json", timeout=20.0)
-        if rc != 0:
-            return {"ok": False, "error": err.strip() or f"agy usage exited {rc}", "groups": []}
-        try:
-            parsed = json.loads(out)
-            cmd_data = (parsed.get("command") or {}).get("data") or {}
-            result = {
-                "ok": True,
-                "description": cmd_data.get("description", ""),
-                "groups": cmd_data.get("groups", []),
-                "raw_text": parsed.get("response", ""),
-            }
-            self._cache["usage"] = (now, result)
-            return result
-        except json.JSONDecodeError:
-            return {"ok": True, "description": "", "groups": [], "raw_text": out.strip()}
+        async with self._lock_for("usage"):
+            now = time.monotonic()
+            cached = self._cache.get("usage")
+            if not force_refresh and cached and now - cached[0] < 120:
+                return cached[1]
+
+            try:
+                rc, out, err = await self._run_agy_cli("usage", "--json", timeout=20.0)
+            except OSError as exc:
+                rc, out, err = 127, "", str(exc)
+            fetched_at = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+            if rc != 0:
+                if cached and not force_refresh:
+                    return cached[1]
+                return {"ok": False, "error": err.strip() or f"agy usage exited {rc}", "groups": [], "fetched_at": fetched_at}
+            try:
+                parsed = json.loads(out)
+                cmd_data = (parsed.get("command") or {}).get("data") or {}
+                result = {
+                    "ok": True,
+                    "description": cmd_data.get("description", ""),
+                    "groups": cmd_data.get("groups", []),
+                    "raw_text": parsed.get("response", ""),
+                    "fetched_at": fetched_at,
+                }
+                self._cache["usage"] = (time.monotonic(), result)
+                return result
+            except json.JSONDecodeError:
+                return {"ok": True, "description": "", "groups": [], "raw_text": out.strip(), "fetched_at": fetched_at}
 
     async def get_remote_control_status(self, *, force_refresh: bool = False) -> dict[str, Any]:
         now = time.monotonic()
         cached = self._cache.get("remote_control")
-        if not force_refresh and cached and now - cached[0] < 15:
+        if not force_refresh and cached and now - cached[0] < 45:
             return cached[1]
 
-        active = False
-        instance_name = ""
-        signed_in_as = ""
-        try:
-            rc, out, _ = await self._run_agy_cli("remote-control", "status", timeout=10.0)
-        except OSError:
-            rc, out = 127, ""
-        if rc == 0 and out:
-            for line in out.splitlines():
-                low = line.lower().strip()
-                if low.startswith("daemon status:"):
-                    status_val = low.split(":", 1)[1].strip()
-                    active = status_val == "active"
-                elif low.startswith("instance name:"):
-                    val = line.split(":", 1)[1].strip()
-                    if "(" in val:
-                        val = val.split("(", 1)[0].strip()
-                    if not val.lower().startswith("not assigned"):
-                        instance_name = val
-                elif low.startswith("signed in as:"):
-                    signed_in_as = line.split(":", 1)[1].strip()
-        result = {
-            "active": active,
-            "instance_name": instance_name,
-            "signed_in_as": signed_in_as,
-        }
-        self._cache["remote_control"] = (now, result)
-        return result
+        async with self._lock_for("remote_control"):
+            now = time.monotonic()
+            cached = self._cache.get("remote_control")
+            if not force_refresh and cached and now - cached[0] < 45:
+                return cached[1]
 
-    async def get_environment(self) -> dict[str, Any]:
-        mcp_rc, mcp_out, _ = await self._run_agy_cli("mcp", "list", timeout=15.0)
-        plug_rc, plug_out, _ = await self._run_agy_cli("plugin", "list", timeout=15.0)
-        rc_status = await self.get_remote_control_status(force_refresh=True)
-        skills = [c for c in self.list_commands() if c["source"] == "skill"]
-        return {
-            "mcp_text": mcp_out.strip() if mcp_rc == 0 else "Unavailable",
-            "plugins_text": plug_out.strip() if plug_rc == 0 else "Unavailable",
-            "skills": skills,
-            "allowed_roots": [str(r) for r in self.settings.resolved_allowed_roots()],
-            "default_workdir": str(self.settings.agy_workdir),
-            "default_mode": self.settings.agy_mode or "default",
-            "default_model": self.settings.agy_model or "default",
-            "remote_control": rc_status,
-            "remote_control_active": bool(rc_status.get("active")),
-            "remote_control_instance": rc_status.get("instance_name") or "",
-        }
+            active = False
+            instance_name = ""
+            signed_in_as = ""
+            try:
+                rc, out, _ = await self._run_agy_cli("remote-control", "status", timeout=10.0)
+            except OSError:
+                rc, out = 127, ""
+            if rc == 0 and out:
+                for line in out.splitlines():
+                    low = line.lower().strip()
+                    if low.startswith("daemon status:"):
+                        status_val = low.split(":", 1)[1].strip()
+                        active = status_val == "active"
+                    elif low.startswith("instance name:"):
+                        val = line.split(":", 1)[1].strip()
+                        if "(" in val:
+                            val = val.split("(", 1)[0].strip()
+                        if not val.lower().startswith("not assigned"):
+                            instance_name = val
+                    elif low.startswith("signed in as:"):
+                        signed_in_as = line.split(":", 1)[1].strip()
+            result = {
+                "active": active,
+                "instance_name": instance_name,
+                "signed_in_as": signed_in_as,
+            }
+            self._cache["remote_control"] = (time.monotonic(), result)
+            return result
+
+    async def get_environment(self, *, force_refresh: bool = False) -> dict[str, Any]:
+        now = time.monotonic()
+        cached = self._cache.get("environment")
+        if not force_refresh and cached and now - cached[0] < 60:
+            return cached[1]
+
+        async with self._lock_for("environment"):
+            now = time.monotonic()
+            cached = self._cache.get("environment")
+            if not force_refresh and cached and now - cached[0] < 60:
+                return cached[1]
+
+            async def _safe_cli(*args: str, timeout: float = 15.0) -> tuple[int, str, str]:
+                try:
+                    return await self._run_agy_cli(*args, timeout=timeout)
+                except OSError:
+                    return 127, "", ""
+
+            (mcp_rc, mcp_out, _), (plug_rc, plug_out, _), rc_status = await asyncio.gather(
+                _safe_cli("mcp", "list", timeout=15.0),
+                _safe_cli("plugin", "list", timeout=15.0),
+                self.get_remote_control_status(force_refresh=force_refresh),
+            )
+            skills = await asyncio.to_thread(lambda: [c for c in self.list_commands() if c["source"] == "skill"])
+            defaults = self.resolve_default_model()
+            fetched_at = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+            result = {
+                "mcp_text": mcp_out.strip() if mcp_rc == 0 else "Unavailable",
+                "plugins_text": plug_out.strip() if plug_rc == 0 else "Unavailable",
+                "skills": skills,
+                "allowed_roots": [str(r) for r in self.settings.resolved_allowed_roots()],
+                "default_workdir": str(self.settings.agy_workdir),
+                "default_mode": defaults["default_mode"],
+                "default_model": defaults["default_model_label"],
+                "default_model_id": defaults["default_model_id"],
+                "remote_control": rc_status,
+                "remote_control_active": bool(rc_status.get("active")),
+                "remote_control_instance": rc_status.get("instance_name") or "",
+                "fetched_at": fetched_at,
+            }
+            self._cache["environment"] = (time.monotonic(), result)
+            return result
+
+    async def warmup(self) -> None:
+        """Background cache warmup on startup so mobile sheets open instantly."""
+        try:
+            await asyncio.gather(
+                self.get_models(),
+                self.get_environment(),
+                self.get_usage(),
+                return_exceptions=True,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass

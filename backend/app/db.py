@@ -727,8 +727,35 @@ class Database:
                 await self.conn.rollback()
                 raise
 
-    async def pop_and_create_queued_turn(self, session_id: str) -> dict[str, Any] | None:
-        """Atomically pop the oldest queued message and create a turn in one SQLite transaction."""
+    async def get_queued_message(self, session_id: str, queue_id: str) -> dict[str, Any] | None:
+        cur = await self.conn.execute(
+            """
+            SELECT id, session_id, content, attachments_json, overrides_json, created_at
+            FROM queued_messages
+            WHERE session_id = ? AND id = ?
+            LIMIT 1
+            """,
+            (session_id, queue_id),
+        )
+        row = await cur.fetchone()
+        if row is None:
+            return None
+        return {
+            "id": row["id"],
+            "session_id": row["session_id"],
+            "content": row["content"],
+            "attachments": _loads_json_list(row["attachments_json"]),
+            "overrides": json.loads(row["overrides_json"] or "{}"),
+            "created_at": row["created_at"],
+        }
+
+    async def pop_and_create_queued_turn(
+        self,
+        session_id: str,
+        *,
+        queue_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Atomically pop the oldest (or specified) queued message and create a turn in one SQLite transaction."""
         now = utc_now_iso()
         user_msg_id = uuid.uuid4().hex
         assistant_msg_id = uuid.uuid4().hex
@@ -743,16 +770,27 @@ class Database:
                 if await active_cur.fetchone() is not None:
                     return None
 
-                q_cur = await self.conn.execute(
-                    """
-                    SELECT id, content, attachments_json, overrides_json
-                    FROM queued_messages
-                    WHERE session_id = ?
-                    ORDER BY created_at ASC, rowid ASC
-                    LIMIT 1
-                    """,
-                    (session_id,),
-                )
+                if queue_id is not None:
+                    q_cur = await self.conn.execute(
+                        """
+                        SELECT id, content, attachments_json, overrides_json
+                        FROM queued_messages
+                        WHERE session_id = ? AND id = ?
+                        LIMIT 1
+                        """,
+                        (session_id, queue_id),
+                    )
+                else:
+                    q_cur = await self.conn.execute(
+                        """
+                        SELECT id, content, attachments_json, overrides_json
+                        FROM queued_messages
+                        WHERE session_id = ?
+                        ORDER BY created_at ASC, rowid ASC
+                        LIMIT 1
+                        """,
+                        (session_id,),
+                    )
                 q_row = await q_cur.fetchone()
                 if q_row is None:
                     return None
@@ -774,7 +812,14 @@ class Database:
                 overrides = json.loads(q_row["overrides_json"] or "{}")
 
                 await self.conn.execute("DELETE FROM queued_messages WHERE id = ?", (q_row["id"],))
-                await self.conn.execute("UPDATE sessions SET updated_at = ? WHERE id = ?", (now, session_id))
+                if session_row["title"] in {"New Chat", "(未命名会话)"}:
+                    new_title = derive_session_title(prompt)
+                    await self.conn.execute(
+                        "UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?",
+                        (new_title, now, session_id),
+                    )
+                else:
+                    await self.conn.execute("UPDATE sessions SET updated_at = ? WHERE id = ?", (now, session_id))
                 await self.conn.execute(
                     """
                     INSERT INTO messages(
@@ -820,7 +865,43 @@ class Database:
                 "mode": session_row["mode"] or "",
                 "sandbox": None if session_row["sandbox"] is None else bool(session_row["sandbox"]),
             },
-            "run": {"id": run_id, "session_id": session_id, "assistant_message_id": assistant_msg_id},
+            "user_message": {
+                "id": user_msg_id,
+                "session_id": session_id,
+                "role": "user",
+                "content": prompt,
+                "thinking": "",
+                "tool_calls": [],
+                "attachments": att_list,
+                "status": "done",
+                "run_id": None,
+                "created_at": now,
+                "updated_at": now,
+            },
+            "assistant_message": {
+                "id": assistant_msg_id,
+                "session_id": session_id,
+                "role": "assistant",
+                "content": "",
+                "thinking": "",
+                "tool_calls": [],
+                "attachments": [],
+                "status": "streaming",
+                "run_id": run_id,
+                "created_at": now,
+                "updated_at": now,
+            },
+            "run": {
+                "id": run_id,
+                "session_id": session_id,
+                "assistant_message_id": assistant_msg_id,
+                "status": "running",
+                "last_seq": 0,
+                "error": None,
+                "created_at": now,
+                "updated_at": now,
+                "finished_at": None,
+            },
         }
 
     async def delete_queued_message(self, session_id: str, queue_id: str) -> bool:

@@ -24,6 +24,7 @@ import com.agymobile.app.data.ToolCallSummary
 import com.agymobile.app.data.UpdateSessionRequest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -78,6 +79,9 @@ data class ChatUiState(
     val artifactsCount: Int = 0,
     val subagentsCount: Int = 0,
     val availableModels: List<ModelOption> = emptyList(),
+    val serverDefaultModelId: String = "",
+    val serverDefaultModelLabel: String = "",
+    val serverDefaultMode: String = "auto",
     val availableCommands: List<CommandItem> = emptyList(),
     val fileSuggestions: List<FileSearchItem> = emptyList(),
     val isLoadingSessions: Boolean = false,
@@ -88,6 +92,7 @@ data class ChatUiState(
     val errorBanner: String? = null,
     val testConnectionState: ConnectionTestState = ConnectionTestState.Idle,
     val folderPicker: FolderPickerState = FolderPickerState(),
+    val showModelPicker: Boolean = false,
     val showParamsSheet: Boolean = false,
     val auxiliary: AuxiliaryState = AuxiliaryState(),
     val usageEnv: UsageEnvState = UsageEnvState(),
@@ -287,15 +292,35 @@ class ChatViewModel(
 
         _uiState.update { it.copy(isLoadingSessions = true, errorBanner = null) }
 
-        // Load metadata (models, commands, projects) in background without blocking chat
+        // Load metadata (models + resolved server default, commands, projects) in background without blocking chat
         viewModelScope.launch {
-            api.getModels(settings.serverUrl, settings.authToken).onSuccess { models ->
-                _uiState.update { it.copy(availableModels = models) }
+            api.getModelsInfo(settings.serverUrl, settings.authToken).onSuccess { resp ->
+                _uiState.update {
+                    it.copy(
+                        availableModels = resp.models,
+                        serverDefaultModelId = resp.defaultModelId.ifBlank { it.serverDefaultModelId },
+                        serverDefaultModelLabel = resp.defaultModelLabel.ifBlank { it.serverDefaultModelLabel },
+                        serverDefaultMode = resp.defaultMode.ifBlank { it.serverDefaultMode },
+                    )
+                }
             }
         }
         viewModelScope.launch {
             api.getCommands(settings.serverUrl, settings.authToken).onSuccess { cmds ->
                 _uiState.update { it.copy(availableCommands = cmds) }
+            }
+        }
+        // Silently pre-warm usage & environment in background so opening the sheet is instant
+        viewModelScope.launch {
+            api.getEnvironment(settings.serverUrl, settings.authToken, refresh = false).onSuccess { env ->
+                _uiState.update {
+                    it.copy(
+                        usageEnv = it.usageEnv.copy(env = env),
+                        serverDefaultModelId = env.defaultModelId.ifBlank { it.serverDefaultModelId },
+                        serverDefaultModelLabel = env.defaultModel.ifBlank { it.serverDefaultModelLabel },
+                        serverDefaultMode = env.defaultMode.ifBlank { it.serverDefaultMode },
+                    )
+                }
             }
         }
         api.listProjects(settings.serverUrl, settings.authToken).onSuccess { projResp ->
@@ -529,6 +554,60 @@ class ChatViewModel(
         }
     }
 
+    // --- Lightweight Model & Mode Picker Sheet ---
+
+    fun openModelPicker() {
+        _uiState.update { it.copy(showModelPicker = true) }
+        val settings = _uiState.value.settings
+        if (settings.isConfigured && _uiState.value.availableModels.isEmpty()) {
+            viewModelScope.launch {
+                api.getModelsInfo(settings.serverUrl, settings.authToken).onSuccess { resp ->
+                    _uiState.update {
+                        it.copy(
+                            availableModels = resp.models,
+                            serverDefaultModelId = resp.defaultModelId.ifBlank { it.serverDefaultModelId },
+                            serverDefaultModelLabel = resp.defaultModelLabel.ifBlank { it.serverDefaultModelLabel },
+                            serverDefaultMode = resp.defaultMode.ifBlank { it.serverDefaultMode },
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun dismissModelPicker() {
+        _uiState.update { it.copy(showModelPicker = false) }
+    }
+
+    fun selectModelQuick(modelId: String) {
+        // Model IDs from `agy models` already encode their tier/effort, so clear legacy parallel effort
+        _uiState.update { it.copy(currentModel = modelId, currentEffort = "") }
+        val sid = _uiState.value.currentSessionId ?: return
+        val settings = _uiState.value.settings
+        viewModelScope.launch {
+            api.updateSession(
+                settings.serverUrl,
+                settings.authToken,
+                sid,
+                UpdateSessionRequest(model = modelId, effort = ""),
+            )
+        }
+    }
+
+    fun selectModeQuick(mode: String) {
+        _uiState.update { it.copy(currentMode = mode) }
+        val sid = _uiState.value.currentSessionId ?: return
+        val settings = _uiState.value.settings
+        viewModelScope.launch {
+            api.updateSession(
+                settings.serverUrl,
+                settings.authToken,
+                sid,
+                UpdateSessionRequest(mode = mode),
+            )
+        }
+    }
+
     // --- Session Params Sheet ---
 
     fun openParamsSheet() {
@@ -536,8 +615,15 @@ class ChatViewModel(
         val settings = _uiState.value.settings
         if (settings.isConfigured && _uiState.value.availableModels.isEmpty()) {
             viewModelScope.launch {
-                api.getModels(settings.serverUrl, settings.authToken).onSuccess { models ->
-                    _uiState.update { it.copy(availableModels = models) }
+                api.getModelsInfo(settings.serverUrl, settings.authToken).onSuccess { resp ->
+                    _uiState.update {
+                        it.copy(
+                            availableModels = resp.models,
+                            serverDefaultModelId = resp.defaultModelId.ifBlank { it.serverDefaultModelId },
+                            serverDefaultModelLabel = resp.defaultModelLabel.ifBlank { it.serverDefaultModelLabel },
+                            serverDefaultMode = resp.defaultMode.ifBlank { it.serverDefaultMode },
+                        )
+                    }
                 }
             }
         }
@@ -549,18 +635,12 @@ class ChatViewModel(
 
     fun applySessionParams(
         title: String,
-        model: String,
-        mode: String,
-        effort: String,
         sandbox: Boolean?,
         pinned: Boolean,
     ) {
         _uiState.update {
             it.copy(
                 currentSessionTitle = title.ifBlank { it.currentSessionTitle },
-                currentModel = model,
-                currentMode = mode,
-                currentEffort = effort,
                 currentSandbox = sandbox,
                 currentPinned = pinned,
             )
@@ -574,9 +654,6 @@ class ChatViewModel(
                 sid,
                 UpdateSessionRequest(
                     title = title.ifBlank { null },
-                    model = model,
-                    mode = mode,
-                    effort = effort,
                     sandbox = sandbox,
                     pinned = pinned,
                 ),
@@ -655,7 +732,10 @@ class ChatViewModel(
     fun selectSession(sessionId: String) {
         val epoch = nextSessionEpoch()
         val isSame = sessionId == _uiState.value.currentSessionId && _uiState.value.messages.isNotEmpty()
-        if (!isSame) cancelStreamJob()
+        if (!isSame) {
+            cancelStreamJob()
+            _uiState.update { it.copy(auxiliary = AuxiliaryState()) }
+        }
         syncJob = viewModelScope.launch {
             syncSessionFromServer(sessionId, silent = isSame, epoch = epoch)
         }
@@ -964,6 +1044,62 @@ class ChatViewModel(
         }
     }
 
+    fun sendQueuedMessageNow(queueId: String) {
+        val sid = _uiState.value.currentSessionId ?: return
+        val settings = _uiState.value.settings
+        if (!settings.isConfigured) return
+        val epoch = sessionEpoch
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSending = true, liveStatusLabel = "正在立即发送排队消息...", errorBanner = null) }
+            api.sendQueuedMessageNow(settings.serverUrl, settings.authToken, sid, queueId).fold(
+                onSuccess = { response ->
+                    if (epoch != sessionEpoch) {
+                        _uiState.update { it.copy(isSending = false) }
+                        return@launch
+                    }
+                    val realSid = response.sessionId.ifBlank { sid }
+                    val userMsg = response.userMessage
+                    val asstMsg = response.assistantMessage
+                    val run = response.run
+                    _uiState.update { st ->
+                        val appended = buildList {
+                            addAll(st.messages)
+                            if (userMsg != null) add(userMsg)
+                            if (asstMsg != null) add(asstMsg)
+                        }.distinctBy { it.id }
+                        st.copy(
+                            isSending = false,
+                            queuedMessages = st.queuedMessages.filterNot { it.id == queueId },
+                            messages = appended,
+                            activeRun = run,
+                            isExternalRunning = false,
+                            liveStatusLabel = "已插队发送，正在启动 agy...",
+                            isReconnecting = false,
+                        )
+                    }
+                    refreshSidebarQuietly()
+                    if (run != null && asstMsg != null) {
+                        attachToRunStream(
+                            sessionId = realSid,
+                            runId = run.id,
+                            assistantMessageId = asstMsg.id,
+                            initialAfterSeq = run.lastSeq,
+                            epoch = epoch,
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    if (epoch != sessionEpoch) {
+                        _uiState.update { it.copy(isSending = false) }
+                        return@launch
+                    }
+                    _uiState.update { it.copy(isSending = false, errorBanner = err.message ?: "立即发送失败") }
+                    syncSessionFromServer(sid, silent = true, epoch = epoch)
+                },
+            )
+        }
+    }
+
     fun stopGeneration() {
         val settings = _uiState.value.settings
         val run = _uiState.value.activeRun ?: return
@@ -990,33 +1126,77 @@ class ChatViewModel(
         val state = _uiState.value
         val settings = state.settings
         if (!settings.isConfigured) return
-        viewModelScope.launch {
-            _uiState.update { it.copy(auxiliary = it.auxiliary.copy(isLoading = true, error = null)) }
-            val wd = state.currentWorkdir.ifBlank { state.defaultWorkdir }
-            val convId = state.currentAgyConversationId
+        val epoch = sessionEpoch
+        val wd = state.currentWorkdir.ifBlank { state.defaultWorkdir }
+        val convId = state.currentAgyConversationId
 
-            val gitDiff = api.getGitDiff(settings.serverUrl, settings.authToken, wd.ifBlank { null }).getOrNull()
-            val artifacts = if (!convId.isNullOrBlank()) {
-                api.listArtifacts(settings.serverUrl, settings.authToken, convId).getOrDefault(emptyList())
-            } else {
-                emptyList()
-            }
-            val subagents = if (!convId.isNullOrBlank()) {
-                api.listSubagents(settings.serverUrl, settings.authToken, convId).getOrDefault(emptyList())
-            } else {
-                emptyList()
-            }
+        _uiState.update {
+            it.copy(
+                auxiliary = it.auxiliary.copy(
+                    isLoadingArtifacts = !convId.isNullOrBlank(),
+                    isLoadingSubagents = !convId.isNullOrBlank(),
+                    isLoadingDiff = true,
+                    error = null,
+                )
+            )
+        }
 
+        // Fire all 3 fetches concurrently and update each tab independently so fast tabs render in <50ms!
+        if (!convId.isNullOrBlank()) {
+            viewModelScope.launch {
+                val artifacts = api.listArtifacts(settings.serverUrl, settings.authToken, convId).getOrDefault(emptyList())
+                if (epoch != sessionEpoch) return@launch
+                _uiState.update {
+                    it.copy(
+                        artifactsCount = artifacts.size,
+                        auxiliary = it.auxiliary.copy(
+                            isLoadingArtifacts = false,
+                            artifactsLoaded = true,
+                            artifacts = artifacts,
+                        ),
+                    )
+                }
+            }
+            viewModelScope.launch {
+                val subagents = api.listSubagents(settings.serverUrl, settings.authToken, convId).getOrDefault(emptyList())
+                if (epoch != sessionEpoch) return@launch
+                _uiState.update {
+                    it.copy(
+                        subagentsCount = subagents.size,
+                        auxiliary = it.auxiliary.copy(
+                            isLoadingSubagents = false,
+                            subagentsLoaded = true,
+                            subagents = subagents,
+                        ),
+                    )
+                }
+            }
+        } else {
             _uiState.update {
                 it.copy(
-                    artifactsCount = artifacts.size,
-                    subagentsCount = subagents.size,
+                    artifactsCount = 0,
+                    subagentsCount = 0,
                     auxiliary = it.auxiliary.copy(
-                        isLoading = false,
-                        artifacts = artifacts,
-                        gitDiff = gitDiff,
-                        subagents = subagents,
+                        isLoadingArtifacts = false,
+                        isLoadingSubagents = false,
+                        artifactsLoaded = true,
+                        subagentsLoaded = true,
+                        artifacts = emptyList(),
+                        subagents = emptyList(),
                     ),
+                )
+            }
+        }
+
+        viewModelScope.launch {
+            val gitDiff = api.getGitDiff(settings.serverUrl, settings.authToken, wd.ifBlank { null }).getOrNull()
+            if (epoch != sessionEpoch) return@launch
+            _uiState.update {
+                it.copy(
+                    auxiliary = it.auxiliary.copy(
+                        isLoadingDiff = false,
+                        gitDiff = gitDiff,
+                    )
                 )
             }
         }
@@ -1026,7 +1206,7 @@ class ChatViewModel(
         val convId = _uiState.value.currentAgyConversationId ?: return
         val settings = _uiState.value.settings
         viewModelScope.launch {
-            _uiState.update { it.copy(auxiliary = it.auxiliary.copy(isLoading = true)) }
+            _uiState.update { it.copy(auxiliary = it.auxiliary.copy(isOpeningArtifact = true)) }
             val opened = if (item.kind == "image") {
                 api.getArtifactBytes(settings.serverUrl, settings.authToken, convId, item.relPath).fold(
                     onSuccess = { bytes -> OpenedArtifact(item = item, imageBytes = bytes) },
@@ -1039,7 +1219,7 @@ class ChatViewModel(
                 )
             }
             _uiState.update {
-                it.copy(auxiliary = it.auxiliary.copy(isLoading = false, openedArtifact = opened))
+                it.copy(auxiliary = it.auxiliary.copy(isOpeningArtifact = false, openedArtifact = opened))
             }
         }
     }
@@ -1062,12 +1242,39 @@ class ChatViewModel(
     fun refreshUsageEnv(forceRefresh: Boolean = true) {
         val settings = _uiState.value.settings
         if (!settings.isConfigured) return
+        // Parallel SWR: show cached data immediately while refreshing usage & env independently
+        _uiState.update {
+            it.copy(
+                usageEnv = it.usageEnv.copy(
+                    isLoadingUsage = true,
+                    isLoadingEnv = true,
+                    error = null,
+                )
+            )
+        }
         viewModelScope.launch {
-            _uiState.update { it.copy(usageEnv = it.usageEnv.copy(isLoading = true, error = null)) }
             val usage = api.getUsage(settings.serverUrl, settings.authToken, refresh = forceRefresh).getOrNull()
-            val env = api.getEnvironment(settings.serverUrl, settings.authToken).getOrNull()
             _uiState.update {
-                it.copy(usageEnv = it.usageEnv.copy(isLoading = false, usage = usage, env = env))
+                it.copy(
+                    usageEnv = it.usageEnv.copy(
+                        isLoadingUsage = false,
+                        usage = usage ?: it.usageEnv.usage,
+                    )
+                )
+            }
+        }
+        viewModelScope.launch {
+            val env = api.getEnvironment(settings.serverUrl, settings.authToken, refresh = forceRefresh).getOrNull()
+            _uiState.update {
+                it.copy(
+                    usageEnv = it.usageEnv.copy(
+                        isLoadingEnv = false,
+                        env = env ?: it.usageEnv.env,
+                    ),
+                    serverDefaultModelId = env?.defaultModelId?.ifBlank { it.serverDefaultModelId } ?: it.serverDefaultModelId,
+                    serverDefaultModelLabel = env?.defaultModel?.ifBlank { it.serverDefaultModelLabel } ?: it.serverDefaultModelLabel,
+                    serverDefaultMode = env?.defaultMode?.ifBlank { it.serverDefaultMode } ?: it.serverDefaultMode,
+                )
             }
         }
     }

@@ -9,6 +9,8 @@ data class PingResponse(
     val version: String = "",
     @SerialName("agy_mode") val agyMode: String = "default",
     @SerialName("agy_model") val agyModel: String = "default",
+    @SerialName("default_model_id") val defaultModelId: String = "",
+    @SerialName("default_model_label") val defaultModelLabel: String = "",
     @SerialName("default_workdir") val defaultWorkdir: String = "",
     @SerialName("remote_control_active") val remoteControlActive: Boolean = false,
     @SerialName("remote_control_instance") val remoteControlInstance: String = "",
@@ -110,6 +112,9 @@ data class ModelOption(
 @Serializable
 data class ModelsResponse(
     val models: List<ModelOption> = emptyList(),
+    @SerialName("default_model_id") val defaultModelId: String = "",
+    @SerialName("default_model_label") val defaultModelLabel: String = "",
+    @SerialName("default_mode") val defaultMode: String = "",
 )
 
 @Serializable
@@ -136,6 +141,7 @@ data class UsageResponse(
     val description: String = "",
     val groups: List<UsageGroup> = emptyList(),
     @SerialName("raw_text") val rawText: String = "",
+    @SerialName("fetched_at") val fetchedAt: String = "",
 )
 
 @Serializable
@@ -159,8 +165,10 @@ data class EnvironmentResponse(
     @SerialName("default_workdir") val defaultWorkdir: String = "",
     @SerialName("default_mode") val defaultMode: String = "",
     @SerialName("default_model") val defaultModel: String = "",
+    @SerialName("default_model_id") val defaultModelId: String = "",
     @SerialName("remote_control_active") val remoteControlActive: Boolean = false,
     @SerialName("remote_control_instance") val remoteControlInstance: String = "",
+    @SerialName("fetched_at") val fetchedAt: String = "",
 )
 
 @Serializable

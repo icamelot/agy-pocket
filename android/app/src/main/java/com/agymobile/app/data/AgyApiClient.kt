@@ -95,12 +95,15 @@ class AgyApiClient(
         return executeJson(req)
     }
 
-    suspend fun getModels(serverUrl: String, token: String, refresh: Boolean = false): Result<List<ModelOption>> {
+    suspend fun getModelsInfo(serverUrl: String, token: String, refresh: Boolean = false): Result<ModelsResponse> {
         val req = runCatching {
             buildRequest(serverUrl, token, "/api/meta/models?refresh=$refresh")
         }.getOrElse { return Result.failure(it) }
-        return executeJson<ModelsResponse>(req).map { it.models }
+        return executeJson(req)
     }
+
+    suspend fun getModels(serverUrl: String, token: String, refresh: Boolean = false): Result<List<ModelOption>> =
+        getModelsInfo(serverUrl, token, refresh).map { it.models }
 
     suspend fun getUsage(serverUrl: String, token: String, refresh: Boolean = false): Result<UsageResponse> {
         val req = runCatching {
@@ -115,8 +118,12 @@ class AgyApiClient(
         return executeJson<CommandsResponse>(req).map { it.commands }
     }
 
-    suspend fun getEnvironment(serverUrl: String, token: String): Result<EnvironmentResponse> {
-        val req = runCatching { buildRequest(serverUrl, token, "/api/meta/environment") }
+    suspend fun getEnvironment(
+        serverUrl: String,
+        token: String,
+        refresh: Boolean = false,
+    ): Result<EnvironmentResponse> {
+        val req = runCatching { buildRequest(serverUrl, token, "/api/meta/environment?refresh=$refresh") }
             .getOrElse { return Result.failure(it) }
         return executeJson(req)
     }
@@ -332,6 +339,20 @@ class AgyApiClient(
                 if (!response.isSuccessful) throw ApiException(response.code, "取消排队失败")
             }
         }
+    }
+
+    suspend fun sendQueuedMessageNow(
+        serverUrl: String,
+        token: String,
+        sessionId: String,
+        queueId: String,
+    ): Result<SendMessageResponse> {
+        val req = runCatching {
+            buildRequest(serverUrl, token, "/api/sessions/${enc(sessionId)}/queue/${enc(queueId)}/send-now") {
+                post("{}".toRequestBody(jsonMediaType))
+            }
+        }.getOrElse { return Result.failure(it) }
+        return executeJson(req)
     }
 
     suspend fun cancelRun(
